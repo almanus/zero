@@ -61,7 +61,7 @@ windows = { version = "0.62", features = [
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
-objc2-av-foundation = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-core-foundation = "0.3"
@@ -70,6 +70,7 @@ objc2-quartz-core = "0.3"
 objc2-core-audio = "0.3"
 objc2-core-audio-types = "0.3"
 objc2-audio-toolbox = "0.3"
+objc2-service-management = "0.3"
 block2 = "0.6"
 dispatch2 = "0.3"
 
