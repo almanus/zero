@@ -574,7 +574,7 @@ enum LearnPhase {
 struct LearnJob {
     phase: LearnPhase,
     until: u64,
-    prints: Vec<u64>,
+    prints: Vec<String>,
 }
 
 struct OpenResult {
@@ -1641,9 +1641,9 @@ impl App {
         }
         if let Ok(mut d) = self.session.sink.signal.lock() {
             if let Some(p) = d.last_probe() {
-                if p.stddev >= d.uniform_stddev && !job.prints.contains(&p.fingerprint) {
-                    job.prints.push(p.fingerprint);
-                    d.learn_no_signal(p.fingerprint);
+                // Learn every distinct non-uniform picture seen (tolerant templates).
+                if p.stddev >= d.uniform_stddev && !d.matches_known(&p) {
+                    job.prints.push(d.learn_no_signal(&p));
                 }
             }
         }
@@ -1660,15 +1660,14 @@ impl App {
                 let prints = std::mem::take(&mut job.prints);
                 self.learn = None;
                 let mut added = 0;
-                for fp in &prints {
-                    let hex = format!("{fp:016x}");
-                    if !self.cfg.auto.no_signal_fingerprints.contains(&hex) {
-                        self.cfg.auto.no_signal_fingerprints.push(hex);
+                for hex in &prints {
+                    if !self.cfg.auto.no_signal_fingerprints.contains(hex) {
+                        self.cfg.auto.no_signal_fingerprints.push(hex.clone());
                         added += 1;
                     }
                 }
                 let _ = self.cfg.save();
-                zlog!("signal: learned {} no-signal fingerprint(s) ({added} new): {:x?}", prints.len(), prints);
+                zlog!("signal: learned {} no-signal template(s) ({added} new)", prints.len());
                 self.sync_capture(now); // in-place switch back, detector reset with the new fingerprints
                 self.toast(&if prints.is_empty() {
                     "Nothing to learn: the picture is already recognised as no signal".to_string()

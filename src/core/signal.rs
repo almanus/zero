@@ -1,78 +1,127 @@
 //! Signal presence detection and the auto open/close state machine.
 //!
-//! The capture side computes a tiny `FrameProbe` (a 32x18 luma grid, ~600 byte reads) for
-//! roughly 4 frames per second, never for every frame, so this costs nothing measurable.
-//! Signal is considered lost when any of these hold:
-//!   * no frames for `stall_ms` (card stops streaming, device unplugged),
-//!   * the frame is uniform (flat black/blue "no signal" screens),
-//!   * the frame matches a learned fingerprint of this card's "no signal" screen.
-//! A merely *static* frame is never treated as lost (a paused game is static).
+//! The capture side computes a `FrameProbe` about 4 times per second (never for every frame):
+//! a dense 160x90 luma sample (exact hash + mean/stddev, ~14k byte reads, ~20 µs) and a coarse
+//! 32x18 quantized grid used to see whether the picture is changing.
+//!
+//! Open and close use deliberately different evidence. Measured on the UGREEN 15389: its "no
+//! signal" screen is black with small yellow text (NOT uniform), it is bit-exact from frame to
+//! frame, and right after the device opens the card emits a few black frames first.
+//!
+//! * **Present** (may open the viewer): frames flow, the picture is not uniform, is not a known
+//!   "no signal" screen, and it is *alive*: it changed at least `min_changes` times within
+//!   `alive_window_ns`, ignoring the first `settle_ns` after (re)opening. A console dashboard
+//!   animates; a card's no-signal screen is a perfectly static digital image, so even an
+//!   unknown no-signal screen can never open the viewer.
+//! * **Lost** (may close the viewer after the grace period): no frames for `stall_ns`, device
+//!   gone, the picture is exactly a known no-signal screen (dense exact hash: built in for this
+//!   card, or learned in Settings), or it has been uniform for `uniform_lost_ns` (30 s, so a
+//!   fade-to-black or a black loading screen never closes the viewer).
+//! * **Unknown** otherwise (e.g. a paused game: static but real): neither opens nor closes.
 
 pub const GRID_W: usize = 32;
 pub const GRID_H: usize = 18;
+pub const CELLS: usize = GRID_W * GRID_H;
+pub const DENSE_W: usize = 160;
+pub const DENSE_H: usize = 90;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Exact fingerprints ("d" + 16 hex) of known cards' "no signal" screens, per capture mode.
+/// Measured on this project's UGREEN 15389 (CM629). Users can add more via
+/// Settings → Learn "no signal" screen (stored in config `auto.no_signal_fingerprints`).
+pub const BUILTIN_NO_SIGNAL: &[&str] = &[
+    "dbca8b701c6ec62f9", // UGREEN 15389, YUY2 1920x1080@60
+    "db6be1fd6a20a9b1a", // UGREEN 15389, NV12 720x480@10 (watch mode)
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameProbe {
-    /// Mean luma 0..255.
+    /// Mean luma 0..255 (dense sample).
     pub mean: f32,
-    /// Luma standard deviation over the grid.
+    /// Luma standard deviation (dense sample).
     pub stddev: f32,
-    /// Hash of the coarsely quantized grid (stable across tiny noise).
-    pub fingerprint: u64,
+    /// FNV-1a hash of the full-precision dense sample: identifies a bit-exact picture.
+    pub exact: u64,
+    /// Luma quantized to 4 bits per cell (0..15), row-major 32x18 (change detection).
+    pub grid: [u8; CELLS],
 }
 
-fn finish(samples: &[u8; GRID_W * GRID_H]) -> FrameProbe {
-    let n = samples.len() as f32;
-    let mean = samples.iter().map(|&v| v as f32).sum::<f32>() / n;
-    let var = samples.iter().map(|&v| (v as f32 - mean).powi(2)).sum::<f32>() / n;
-    // FNV-1a over 4-bit quantized luma.
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &v in samples.iter() {
-        h ^= (v >> 4) as u64;
-        h = h.wrapping_mul(0x100000001b3);
+impl Default for FrameProbe {
+    fn default() -> Self {
+        FrameProbe { mean: 0.0, stddev: 0.0, exact: 0, grid: [0; CELLS] }
     }
-    FrameProbe { mean, stddev: var.sqrt(), fingerprint: h }
+}
+
+impl FrameProbe {
+    /// Config string for this exact picture.
+    pub fn fingerprint_str(&self) -> String {
+        format!("d{:016x}", self.exact)
+    }
+}
+
+/// Number of coarse cells whose quantized luma differs by 2 or more steps.
+pub fn grid_distance(a: &[u8; CELLS], b: &[u8; CELLS]) -> usize {
+    a.iter().zip(b.iter()).filter(|(x, y)| x.abs_diff(**y) >= 2).count()
+}
+
+fn parse_fingerprint(s: &str) -> Option<u64> {
+    let h = s.trim().strip_prefix('d')?;
+    if h.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(h, 16).ok()
+}
+
+/// Generic probe over a luma sampler `f(x, y)`.
+fn probe_with(width: usize, height: usize, f: impl Fn(usize, usize) -> u8) -> FrameProbe {
+    let mut p = FrameProbe::default();
+    if width == 0 || height == 0 {
+        return p;
+    }
+    for gy in 0..GRID_H {
+        let y = (gy * 2 + 1) * height / (GRID_H * 2);
+        for gx in 0..GRID_W {
+            let x = (gx * 2 + 1) * width / (GRID_W * 2);
+            p.grid[gy * GRID_W + gx] = f(x, y) >> 4;
+        }
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    let (mut sum, mut sum2) = (0u64, 0u64);
+    for gy in 0..DENSE_H {
+        let y = (gy * 2 + 1) * height / (DENSE_H * 2);
+        for gx in 0..DENSE_W {
+            let x = (gx * 2 + 1) * width / (DENSE_W * 2);
+            let v = f(x, y);
+            h ^= v as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            sum += v as u64;
+            sum2 += (v as u64) * (v as u64);
+        }
+    }
+    let n = (DENSE_W * DENSE_H) as f64;
+    let mean = sum as f64 / n;
+    p.mean = mean as f32;
+    p.stddev = (sum2 as f64 / n - mean * mean).max(0.0).sqrt() as f32;
+    p.exact = h;
+    p
 }
 
 /// Probe a packed 4:2:2 frame. `y_offset` is 0 for YUY2 (Y0 U Y1 V) and 1 for UYVY.
 pub fn probe_packed422(data: &[u8], stride: usize, width: usize, height: usize, y_offset: usize) -> FrameProbe {
-    let mut s = [0u8; GRID_W * GRID_H];
-    if width == 0 || height == 0 {
-        return finish(&s);
-    }
-    for gy in 0..GRID_H {
-        let y = (gy * 2 + 1) * height / (GRID_H * 2);
-        for gx in 0..GRID_W {
-            let x = (gx * 2 + 1) * width / (GRID_W * 2);
-            let idx = y * stride + x * 2 + y_offset;
-            s[gy * GRID_W + gx] = data.get(idx).copied().unwrap_or(0);
-        }
-    }
-    finish(&s)
+    probe_with(width, height, |x, y| data.get(y * stride + x * 2 + y_offset).copied().unwrap_or(0))
 }
 
 /// Probe a planar/semi-planar frame given its luma plane (NV12 Y plane, or any 8-bit luma).
 pub fn probe_luma_plane(y_plane: &[u8], stride: usize, width: usize, height: usize) -> FrameProbe {
-    let mut s = [0u8; GRID_W * GRID_H];
-    if width == 0 || height == 0 {
-        return finish(&s);
-    }
-    for gy in 0..GRID_H {
-        let y = (gy * 2 + 1) * height / (GRID_H * 2);
-        for gx in 0..GRID_W {
-            let x = (gx * 2 + 1) * width / (GRID_W * 2);
-            s[gy * GRID_W + gx] = y_plane.get(y * stride + x).copied().unwrap_or(0);
-        }
-    }
-    finish(&s)
+    probe_with(width, height, |x, y| y_plane.get(y * stride + x).copied().unwrap_or(0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignalState {
-    /// No information yet (just opened).
+    /// Not enough evidence either way (just opened, or a static-but-real picture).
     Unknown,
+    /// A live picture.
     Present,
-    /// No usable picture: stalled, uniform or the card's "no signal" screen.
+    /// No usable picture: stalled, device gone, the card's "no signal" screen, or long uniform.
     Lost,
 }
 
@@ -87,21 +136,42 @@ pub enum LossReason {
 pub struct SignalDetector {
     pub stall_ns: u64,
     pub uniform_stddev: f32,
-    known_no_signal: Vec<u64>,
+    /// Window in which `min_changes` picture changes must occur for the picture to be alive.
+    pub alive_window_ns: u64,
+    /// Present needs at least this many separate changes within `alive_window_ns`.
+    pub min_changes: usize,
+    /// Changes during the first moments after (re)opening are ignored (start-up frames).
+    pub settle_ns: u64,
+    /// Uniform this long counts as lost (fallback for unlearned flat no-signal screens).
+    pub uniform_lost_ns: u64,
+    known: Vec<u64>,
     last_frame_ns: u64,
     last_probe: Option<FrameProbe>,
+    change_times: [u64; 4],
+    change_idx: usize,
+    uniform_since_ns: Option<u64>,
     device_gone: bool,
     opened_ns: u64,
 }
 
 impl SignalDetector {
-    pub fn new(now_ns: u64, fingerprints_hex: &[String]) -> SignalDetector {
+    /// `known` = config strings ("d" + 16 hex). Other formats (older builds) are ignored.
+    pub fn new(now_ns: u64, known: &[String]) -> SignalDetector {
+        let mut k: Vec<u64> = BUILTIN_NO_SIGNAL.iter().filter_map(|s| parse_fingerprint(s)).collect();
+        k.extend(known.iter().filter_map(|s| parse_fingerprint(s)));
         SignalDetector {
             stall_ns: 1_000_000_000,
             uniform_stddev: 3.0,
-            known_no_signal: fingerprints_hex.iter().filter_map(|s| u64::from_str_radix(s, 16).ok()).collect(),
+            alive_window_ns: 4_000_000_000,
+            min_changes: 2,
+            settle_ns: 1_500_000_000,
+            uniform_lost_ns: 30_000_000_000,
+            known: k,
             last_frame_ns: 0,
             last_probe: None,
+            change_times: [0; 4],
+            change_idx: 0,
+            uniform_since_ns: None,
             device_gone: false,
             opened_ns: now_ns,
         }
@@ -116,6 +186,17 @@ impl SignalDetector {
     /// Call a few times per second with a probe of the newest frame.
     pub fn on_probe(&mut self, now_ns: u64, p: FrameProbe) {
         self.last_frame_ns = now_ns;
+        if let Some(prev) = &self.last_probe {
+            if grid_distance(&prev.grid, &p.grid) >= 2 && now_ns.saturating_sub(self.opened_ns) >= self.settle_ns {
+                self.change_times[self.change_idx % self.change_times.len()] = now_ns;
+                self.change_idx += 1;
+            }
+        }
+        if p.stddev < self.uniform_stddev {
+            self.uniform_since_ns.get_or_insert(now_ns);
+        } else {
+            self.uniform_since_ns = None;
+        }
         self.last_probe = Some(p);
     }
 
@@ -123,11 +204,16 @@ impl SignalDetector {
         self.device_gone = true;
     }
 
-    pub fn learn_no_signal(&mut self, fp: u64) -> String {
-        if !self.known_no_signal.contains(&fp) {
-            self.known_no_signal.push(fp);
+    /// Remember `p` as a "no signal" picture. Returns the string to store in the config.
+    pub fn learn_no_signal(&mut self, p: &FrameProbe) -> String {
+        if !self.known.contains(&p.exact) {
+            self.known.push(p.exact);
         }
-        format!("{fp:016x}")
+        p.fingerprint_str()
+    }
+
+    pub fn matches_known(&self, p: &FrameProbe) -> bool {
+        self.known.contains(&p.exact)
     }
 
     pub fn last_probe(&self) -> Option<FrameProbe> {
@@ -148,12 +234,18 @@ impl SignalDetector {
         if now_ns.saturating_sub(self.last_frame_ns) > self.stall_ns {
             return (SignalState::Lost, Some(LossReason::Stall));
         }
-        match self.last_probe {
-            None => (SignalState::Unknown, None),
-            Some(p) if self.known_no_signal.contains(&p.fingerprint) => (SignalState::Lost, Some(LossReason::NoSignalScreen)),
-            Some(p) if p.stddev < self.uniform_stddev => (SignalState::Lost, Some(LossReason::Uniform)),
-            Some(_) => (SignalState::Present, None),
+        let Some(p) = &self.last_probe else { return (SignalState::Unknown, None) };
+        if self.matches_known(p) {
+            return (SignalState::Lost, Some(LossReason::NoSignalScreen));
         }
+        if let Some(since) = self.uniform_since_ns {
+            if now_ns.saturating_sub(since) >= self.uniform_lost_ns {
+                return (SignalState::Lost, Some(LossReason::Uniform));
+            }
+            return (SignalState::Unknown, None);
+        }
+        let recent = self.change_times.iter().filter(|&&t| t != 0 && now_ns.saturating_sub(t) <= self.alive_window_ns).count();
+        if recent >= self.min_changes { (SignalState::Present, None) } else { (SignalState::Unknown, None) }
     }
 }
 
@@ -168,7 +260,8 @@ pub enum AutoEvent {
 /// * Watching (viewer closed): open as soon as the signal is `Present`.
 /// * Viewer open: close only after the signal has been continuously `Lost` for `grace_ns`,
 ///   and only if a signal was seen during this viewer session (so opening the viewer by
-///   hand with the console off does not immediately close it again).
+///   hand with the console off does not immediately close it again). `Unknown` (a paused,
+///   static picture) never closes the viewer and resets the loss timer.
 pub struct AutoLauncher {
     pub enabled: bool,
     pub paused: bool,
@@ -225,7 +318,10 @@ impl AutoLauncher {
                     None
                 }
             }
-            SignalState::Unknown => None,
+            SignalState::Unknown => {
+                self.lost_since = None;
+                None
+            }
         }
     }
 }
@@ -234,6 +330,22 @@ impl AutoLauncher {
 mod tests {
     use super::*;
     const S: u64 = 1_000_000_000;
+    const MS: u64 = 1_000_000;
+
+    fn frame_with_text(w: usize, h: usize, text_on: bool, shift: usize) -> Vec<u8> {
+        // YUY2: black (16) with a bright block ("text") in the middle; `shift` moves content.
+        let mut buf = vec![0u8; w * 2 * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w * 2 + x * 2;
+                let in_text = text_on && x > w * 2 / 5 + shift && x < w * 3 / 5 + shift && y > h * 2 / 5 && y < h * 3 / 5;
+                buf[i] = if in_text { 200 } else { 16 };
+                buf[i + 1] = 128;
+            }
+        }
+        buf
+    }
+
     #[test]
     fn grace_period() {
         let mut a = AutoLauncher::new(true, 3.0);
@@ -247,6 +359,7 @@ mod tests {
         assert_eq!(a.update(5 * S, SignalState::Lost), None);
         assert_eq!(a.update(8 * S + 1, SignalState::Lost), Some(AutoEvent::CloseViewer));
     }
+
     #[test]
     fn manual_open_without_signal_stays() {
         let mut a = AutoLauncher::new(true, 3.0);
@@ -254,12 +367,66 @@ mod tests {
         assert_eq!(a.update(0, SignalState::Lost), None);
         assert_eq!(a.update(10 * S, SignalState::Lost), None);
     }
+
     #[test]
-    fn uniform_is_lost() {
+    fn static_unknown_screen_never_opens_but_animation_does() {
+        let (w, h) = (640, 360);
         let mut d = SignalDetector::new(0, &[]);
-        let buf = vec![16u8; 1920 * 2 * 1080];
-        d.on_probe(S, probe_packed422(&buf, 1920 * 2, 1920, 1080, 0));
-        assert_eq!(d.state(S).0, SignalState::Lost);
-        assert_eq!(d.state(3 * S).1, Some(LossReason::Stall));
+        let black = vec![16u8; w * 2 * h];
+        let still = frame_with_text(w, h, true, 0);
+        let moved = frame_with_text(w, h, true, w / 8);
+        // Start-up glitch inside the settle time: black frame, then the steady screen.
+        d.on_probe(100 * MS, probe_packed422(&black, w * 2, w, h, 0));
+        for i in 1..20u64 {
+            d.on_probe(i * 250 * MS, probe_packed422(&still, w * 2, w, h, 0));
+            assert_ne!(d.state(i * 250 * MS).0, SignalState::Present, "static no-signal screen must not count as present");
+        }
+        // One change is not enough...
+        d.on_probe(5000 * MS, probe_packed422(&moved, w * 2, w, h, 0));
+        assert_ne!(d.state(5000 * MS).0, SignalState::Present);
+        // ...two are (an animating dashboard).
+        d.on_probe(5250 * MS, probe_packed422(&still, w * 2, w, h, 0));
+        assert_eq!(d.state(5250 * MS).0, SignalState::Present);
+        // Then static (paused game): Unknown after the alive window, never Lost.
+        d.on_probe(11 * S, probe_packed422(&still, w * 2, w, h, 0));
+        assert_eq!(d.state(11 * S).0, SignalState::Unknown);
+    }
+
+    #[test]
+    fn learned_exact_screen_is_lost_but_near_misses_are_not() {
+        let (w, h) = (1920, 1080);
+        let mut d = SignalDetector::new(0, &[]);
+        let ns = frame_with_text(w, h, true, 0);
+        let p = probe_packed422(&ns, w * 2, w, h, 0);
+        let s = d.learn_no_signal(&p);
+        assert!(s.starts_with('d') && s.len() == 17);
+        let mut d2 = SignalDetector::new(0, &[s]);
+        d2.on_probe(S, p);
+        assert_eq!(d2.state(S), (SignalState::Lost, Some(LossReason::NoSignalScreen)));
+        // A pure black frame and a slightly different picture must NOT match.
+        let black = vec![16u8; w * 2 * h];
+        assert!(!d2.matches_known(&probe_packed422(&black, w * 2, w, h, 0)));
+        let mut near = ns.clone();
+        near[(h / 2) * w * 2 + (w / 2) * 2] = 201;
+        assert!(!d2.matches_known(&probe_packed422(&near, w * 2, w, h, 0)) || {
+            // the tweak may fall between dense samples; tweak a sampled pixel instead
+            let x = (2 * 80 + 1) * w / (DENSE_W * 2);
+            let y = (2 * 45 + 1) * h / (DENSE_H * 2);
+            let mut n2 = ns.clone();
+            n2[y * w * 2 + x * 2] = 199;
+            !d2.matches_known(&probe_packed422(&n2, w * 2, w, h, 0))
+        });
+    }
+
+    #[test]
+    fn uniform_only_lost_after_long_time_and_stall_is_lost() {
+        let mut d = SignalDetector::new(0, &[]);
+        let buf = vec![16u8; 640 * 2 * 360];
+        let p = probe_packed422(&buf, 640 * 2, 640, 360, 0);
+        d.on_probe(S, p);
+        assert_eq!(d.state(S).0, SignalState::Unknown); // fade to black: no decision
+        d.on_probe(32 * S, p);
+        assert_eq!(d.state(32 * S), (SignalState::Lost, Some(LossReason::Uniform)));
+        assert_eq!(d.state(34 * S).1, Some(LossReason::Stall));
     }
 }

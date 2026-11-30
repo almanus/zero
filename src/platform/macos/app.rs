@@ -1007,7 +1007,7 @@ impl App {
             self.rt.status = "Nothing to learn yet (no frames)".into();
             return;
         };
-        let hex = s.learn_no_signal(p.fingerprint);
+        let hex = s.learn_no_signal(&p);
         drop(s);
         if !self.cfg.auto.no_signal_fingerprints.contains(&hex) {
             self.cfg.auto.no_signal_fingerprints.push(hex.clone());
