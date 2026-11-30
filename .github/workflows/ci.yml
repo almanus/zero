@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: target/x86_64-pc-windows-msvc/release/Zero.exe
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: dist/Zero.app
+          - name: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: dist/Zero.app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Unit tests (core logic)
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --target ${{ matrix.target }}
+
+      - name: Clippy
+        run: cargo clippy --target ${{ matrix.target }} -- -D clippy::correctness
+
+      - name: Release build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Bundle Zero.app (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          chmod +x scripts/bundle-macos.sh
+          TARGET=${{ matrix.target }} scripts/bundle-macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zero-${{ matrix.name }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
