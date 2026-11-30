@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: windows-x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (core logic)
+        run: cargo test
+      - name: Clippy (correctness)
+        run: cargo clippy --all-targets -- -D clippy::correctness
+      - name: Release build
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zero-windows-x64
+          path: target/release/Zero.exe
+          if-no-files-found: error
+
+  macos:
+    name: macos-universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (core logic)
+        run: cargo test
+      - name: Clippy (correctness, both architectures)
+        run: |
+          cargo clippy --target aarch64-apple-darwin -- -D clippy::correctness
+          cargo clippy --target x86_64-apple-darwin -- -D clippy::correctness
+      - name: Build universal Zero.app (arm64 + x86_64)
+        run: |
+          chmod +x scripts/bundle-macos.sh
+          scripts/bundle-macos.sh --universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zero-macos-universal
+          path: dist/Zero.app
+          if-no-files-found: error

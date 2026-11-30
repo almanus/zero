@@ -167,7 +167,7 @@ pub fn ls_mode_detail(m: LsMode) -> &'static str {
     match m {
         LsMode::Off => "Pure capture path. Lowest latency (default).",
         LsMode::Upscale => "Zero shows a 1:1 window, LS upscales it. Costs an extra capture + present (a few ms).",
-        LsMode::Framegen => "LSFG waits for the next real frame to interpolate: roughly +10-20 ms plus GPU load.",
+        LsMode::Framegen => "LSFG waits for the next real frame to interpolate: roughly +5-15 ms plus GPU load.",
         LsMode::Both => "Upscale + frame generation. Highest latency of the four.",
     }
 }
