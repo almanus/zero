@@ -527,10 +527,17 @@ impl Renderer {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
+            // Direct2D shares this immediate context and leaves its own state behind: re-set
+            // the complete pipeline every draw (all cheap state calls).
             self.ctx.RSSetState(None);
             self.ctx.OMSetBlendState(None, None, 0xffff_ffff);
+            self.ctx.OMSetDepthStencilState(None, 0);
             self.ctx.IASetInputLayout(None);
+            self.ctx.IASetVertexBuffers(0, 1, Some(&None), Some(&0), Some(&0));
             self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.GSSetShader(None, None);
+            self.ctx.HSSetShader(None, None);
+            self.ctx.DSSetShader(None, None);
             self.ctx.VSSetShader(&self.vs, None);
             self.ctx.PSSetShader(&ps, None);
             self.ctx.PSSetShaderResources(0, Some(&srvs));

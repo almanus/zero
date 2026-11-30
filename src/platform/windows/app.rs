@@ -165,6 +165,12 @@ fn render_main(mut c: RenderInit) {
         }
     };
     let mut ui = make_ui(&r, c.autohide_ms);
+    if let Some(u) = ui.as_mut() {
+        u.set_overlays(c.overlay.show_stats, c.overlay.stopwatch, clock::now_ns());
+    }
+    // `needs_draw` equivalent without building the frame state first: the UI's own state
+    // (bar, sheet, toast, overlays set via set_overlays) plus the overlays we carry.
+    let ui_needs = |ui: &Option<Ui>, ov: &Overlay, now: u64| ui.as_ref().is_some_and(|u| ov.show_stats || ov.stopwatch || u.wants_draw(now));
     let mut sink: Option<Arc<CaptureSink<Frame>>> = None;
     let mut settings_open = false;
     let mut need_redraw = true;
@@ -261,9 +267,13 @@ fn render_main(mut c: RenderInit) {
                     need_redraw |= settings_open;
                 }
                 RenderCmd::Overlay(o) => {
+                    let toggled = o.show_stats != c.overlay.show_stats || o.stopwatch != c.overlay.stopwatch;
                     c.overlay = *o;
                     lines_dirty = true;
-                    need_redraw |= ui.as_ref().is_some_and(|u| u.wants_draw(now));
+                    if let Some(u) = ui.as_mut() {
+                        u.set_overlays(c.overlay.show_stats, c.overlay.stopwatch, now);
+                    }
+                    need_redraw |= toggled || ui_needs(&ui, &c.overlay, now);
                 }
                 RenderCmd::SettingsOpen(b) => {
                     settings_open = b;
@@ -295,6 +305,10 @@ fn render_main(mut c: RenderInit) {
                 u.on_mouse_move(x, y, now);
             }
         }
+        // Live slider values while dragging (e.g. volume) arrive here, not only on release.
+        if let Some(a) = ui.as_mut().and_then(|u| u.take_action()) {
+            send(&c.out, &c.main_wake, RenderEvent::Action(a));
+        }
         if let Some((w, h)) = pending_resize.take() {
             if let Some(u) = ui.as_mut() {
                 u.release_targets();
@@ -321,7 +335,7 @@ fn render_main(mut c: RenderInit) {
 
         // ---- decide whether to present ----
         let has_frame = sink.as_ref().is_some_and(|s| s.mailbox.has_frame());
-        let ui_wants = ui.as_ref().is_some_and(|u| u.wants_draw(now));
+        let ui_wants = ui_needs(&ui, &c.overlay, now);
         let ui_due = !c.params.present_once
             && ((anim && now >= last_present + interval) || ui_wants != ui_drawn || (stats_idle_refresh && ui_wants && now >= last_present + 250_000_000));
         // In "present once" (Lossless Scaling) mode a non-video present would repeat a frame;
@@ -354,7 +368,7 @@ fn render_main(mut c: RenderInit) {
             }
         };
         let now2 = clock::now_ns();
-        let ui_wants = ui.as_ref().is_some_and(|u| u.wants_draw(now2));
+        let ui_wants = ui_needs(&ui, &c.overlay, now2);
         if ui_wants {
             if c.overlay.show_stats && now2.saturating_sub(snap_at) > 250_000_000 {
                 if let Some(s) = sink.as_ref() {
@@ -426,6 +440,9 @@ fn render_main(mut c: RenderInit) {
         need_redraw = false;
         if DXGI_DEVICE_LOST.contains(&hr.0) {
             zlog!("render: device lost ({:#x}), recreating", hr.0 as u32);
+            if let Some(u) = ui.as_mut() {
+                u.release_targets(); // before the swap chain goes away
+            }
             drop(ui.take());
             drop(r);
             match Renderer::new(Some(hwnd)) {
@@ -434,6 +451,7 @@ fn render_main(mut c: RenderInit) {
                     ui = make_ui(&r, c.autohide_ms);
                     if let Some(u) = ui.as_mut() {
                         u.set_settings_open(settings_open, tp);
+                        u.set_overlays(c.overlay.show_stats, c.overlay.stopwatch, tp);
                     }
                     need_redraw = true;
                     continue;
@@ -463,6 +481,9 @@ fn render_main(mut c: RenderInit) {
                 lines_dirty = true;
             }
         }
+    }
+    if let Some(u) = ui.as_mut() {
+        u.release_targets();
     }
     drop(ui);
     drop(r);
@@ -1159,6 +1180,9 @@ impl App {
         // Test hook: run "Learn no-signal screen" without the UI (used by automated checks).
         if std::env::var_os("ZERO_TEST_LEARN").is_some() {
             self.learn_no_signal();
+        }
+        if std::env::var_os("ZERO_TEST_SETTINGS").is_some() {
+            self.set_settings(true);
         }
     }
 
