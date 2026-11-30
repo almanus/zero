@@ -9,56 +9,50 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows-x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: target/x86_64-pc-windows-msvc/release/Zero.exe
-          - name: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: dist/Zero.app
-          - name: macos-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: dist/Zero.app
+  windows:
+    name: windows-x64
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
           components: clippy
-
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
       - name: Unit tests (core logic)
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo test --target ${{ matrix.target }}
-
-      - name: Clippy
-        run: cargo clippy --target ${{ matrix.target }} -- -D clippy::correctness
-
+        run: cargo test
+      - name: Clippy (correctness)
+        run: cargo clippy --all-targets -- -D clippy::correctness
       - name: Release build
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Bundle Zero.app (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          chmod +x scripts/bundle-macos.sh
-          TARGET=${{ matrix.target }} scripts/bundle-macos.sh
-
+        run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: Zero-${{ matrix.name }}
-          path: ${{ matrix.artifact }}
+          name: Zero-windows-x64
+          path: target/release/Zero.exe
+          if-no-files-found: error
+
+  macos:
+    name: macos-universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (core logic)
+        run: cargo test
+      - name: Clippy (correctness, both architectures)
+        run: |
+          cargo clippy --target aarch64-apple-darwin -- -D clippy::correctness
+          cargo clippy --target x86_64-apple-darwin -- -D clippy::correctness
+      - name: Build universal Zero.app (arm64 + x86_64)
+        run: |
+          chmod +x scripts/bundle-macos.sh
+          scripts/bundle-macos.sh --universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zero-macos-universal
+          path: dist/Zero.app
           if-no-files-found: error
