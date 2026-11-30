@@ -5,6 +5,7 @@ pub mod audio;
 pub mod autostart;
 pub mod bench;
 pub mod capture;
+pub mod fake;
 pub mod lossless;
 pub mod render;
 pub mod screenshot;

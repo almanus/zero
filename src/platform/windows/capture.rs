@@ -20,7 +20,7 @@ use crate::core::modes::{DeviceInfo, PixelFormat, VideoMode};
 use crate::core::signal::{FrameProbe, probe_luma_plane, probe_packed422};
 use crate::platform::{CaptureBackend, CaptureEvent, CaptureSink};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL};
 use windows::Win32::Media::MediaFoundation::*;
@@ -84,6 +84,23 @@ impl Frame {
     /// Lock the frame's buffer for reading (zero-copy for 2D buffers).
     pub fn lock(&self) -> Result<FrameLock> {
         unsafe { lock_sample(&self.sample, &self.info) }
+    }
+
+    /// A frame backed by a plain memory buffer (tightly packed rows). Used by tests to drive
+    /// the renderer without a capture device.
+    pub fn synthetic(info: FrameInfo, data: &[u8]) -> Result<Frame> {
+        ensure_mf()?;
+        unsafe {
+            let buf = MFCreateMemoryBuffer(data.len() as u32)?;
+            let mut p = std::ptr::null_mut();
+            buf.Lock(&mut p, None, None)?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            buf.Unlock()?;
+            buf.SetCurrentLength(data.len() as u32)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buf)?;
+            Ok(Frame { sample, arrival_ns: clock::now_ns(), device_age_ns: None, info, seq: 1 })
+        }
     }
 }
 
@@ -334,6 +351,8 @@ struct Shared {
     reader: Mutex<Option<SendReader>>,
     st: Mutex<CbState>,
     stopped: AtomicBool,
+    /// An in-place media type change is running: drop callbacks, issue no requests.
+    switching: AtomicBool,
     failed: AtomicBool,
     last_error: Mutex<String>,
     ts_source: AtomicU8,
@@ -379,6 +398,26 @@ impl Shared {
     }
 }
 
+// Every device activation / shutdown is counted and logged: each one can make Windows show
+// its "camera on / camera off" notification, so Zero must not churn the device.
+static DEVICE_OPENS: AtomicU32 = AtomicU32::new(0);
+static DEVICE_CLOSES: AtomicU32 = AtomicU32::new(0);
+
+/// (device activations, device shutdowns) since process start.
+pub fn device_counts() -> (u32, u32) {
+    (DEVICE_OPENS.load(Ordering::Relaxed), DEVICE_CLOSES.load(Ordering::Relaxed))
+}
+
+fn note_open(name: &str, why: &str) {
+    let n = DEVICE_OPENS.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::zlog!("capture: DEVICE OPEN #{n} {name} ({why})");
+}
+
+fn note_close(name: &str) {
+    let n = DEVICE_CLOSES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::zlog!("capture: DEVICE CLOSE #{n} {name}");
+}
+
 thread_local! {
     static BOOSTED: Cell<bool> = const { Cell::new(false) };
 }
@@ -402,7 +441,7 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
         let now = clock::now_ns();
         boost_once();
         let sh = &self.sh;
-        if sh.stopped.load(Ordering::Acquire) {
+        if sh.stopped.load(Ordering::Acquire) || sh.switching.load(Ordering::Acquire) {
             return Ok(());
         }
         if hrstatus.is_err() {
@@ -452,10 +491,11 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
                 sh.first.set();
             }
         }
-        // Exactly one request in flight: issue the next one only now.
+        // Exactly one request in flight: issue the next one only now. The flags are checked
+        // under the reader lock so `set_mode`/`stop` can fence off new requests.
         let g = sh.reader.lock().unwrap();
         if let Some(r) = g.as_ref() {
-            if !sh.stopped.load(Ordering::Acquire) {
+            if !sh.stopped.load(Ordering::Acquire) && !sh.switching.load(Ordering::Acquire) {
                 if let Err(e) = unsafe { r.0.ReadSample(FIRST_VIDEO, 0, None, None, None, None) } {
                     drop(g);
                     sh.fail(describe_hr(e.code()));
@@ -478,7 +518,7 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
                 self.sh.fail("Capture card disconnected.".into());
             } else if t == MEVideoCaptureDevicePreempted.0 {
                 self.sh.fail(IN_USE_MSG.into());
-            } else if t == MEError.0 {
+            } else if t == MEError.0 && !self.sh.switching.load(Ordering::Acquire) {
                 self.sh.fail(describe_hr(if status.is_err() { status } else { E_FAIL }));
             }
         }
@@ -492,9 +532,13 @@ pub struct Capture {
     reader: Option<IMFSourceReader>,
     source: Option<IMFMediaSource>,
     activate: Option<IMFActivate>,
+    device: DeviceInfo,
+    native: Vec<VideoMode>,
     info: FrameInfo,
     mode: VideoMode,
     decoder: bool,
+    /// Reader created with converters enabled (only needed for MJPEG).
+    converters: bool,
 }
 unsafe impl Send for Capture {}
 
@@ -505,6 +549,13 @@ impl Capture {
     }
     pub fn mode(&self) -> &VideoMode {
         &self.mode
+    }
+    pub fn device(&self) -> &DeviceInfo {
+        &self.device
+    }
+    /// All native modes of the open device (read from the same activation, no extra open).
+    pub fn native_modes(&self) -> &[VideoMode] {
+        &self.native
     }
     /// True when an MJPEG decoder sits in the reader (compressed fallback path).
     pub fn uses_decoder(&self) -> bool {
@@ -520,6 +571,245 @@ impl Capture {
     }
     pub fn failed(&self) -> bool {
         self.sh.failed.load(Ordering::Acquire)
+    }
+
+    /// Activate the device ONCE, read its native modes from the media source, let `select`
+    /// pick one, then start streaming it. (The trait's `open` is this with a fixed mode.)
+    pub fn open_with(
+        device: &DeviceInfo,
+        sink: Arc<CaptureSink<Frame>>,
+        select: &dyn Fn(&[VideoMode]) -> std::result::Result<usize, String>,
+    ) -> std::result::Result<Capture, String> {
+        ensure_mf().map_err(ctx("MFStartup"))?;
+        let act = find_activate(device).map_err(|_| format!("Capture device not found: {}", device.name))?;
+        let source: IMFMediaSource = unsafe { act.ActivateObject() }.map_err(ctx("activate device"))?;
+        note_open(&device.name, "stream");
+        let sh = Arc::new(Shared {
+            sink: sink.clone(),
+            reader: Mutex::new(None),
+            st: Mutex::new(CbState {
+                info: FrameInfo { format: PixelFormat::Other, width: 0, height: 0, alloc_height: 0, stride: 0 },
+                seq: 0,
+                probe_every: 15,
+            }),
+            stopped: AtomicBool::new(false),
+            switching: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            last_error: Mutex::new(String::new()),
+            ts_source: AtomicU8::new(0),
+            flushed: util::Event::new_auto(),
+            first: util::Event::new_manual(),
+        });
+        let cb: IMFSourceReaderCallback = ReaderCallback { sh: sh.clone() }.into();
+        let placeholder = VideoMode { width: 0, height: 0, fps_num: 0, fps_den: 1, format: PixelFormat::Other, native_index: 0 };
+        let mut cap = Capture {
+            sh: sh.clone(),
+            _cb: cb.clone(),
+            reader: None,
+            source: Some(source.clone()),
+            activate: Some(act),
+            device: device.clone(),
+            native: Vec::new(),
+            info: FrameInfo { format: PixelFormat::Other, width: 0, height: 0, alloc_height: 0, stride: 0 },
+            mode: placeholder,
+            decoder: false,
+            converters: false,
+        };
+        let native = match unsafe { native_modes_of_source(&source) } {
+            Ok(m) if !m.is_empty() => m,
+            Ok(_) => {
+                cap.stop();
+                return Err(format!("{} reports no video modes", device.name));
+            }
+            Err(e) => {
+                let msg = ctx("read modes")(e);
+                cap.stop();
+                return Err(msg);
+            }
+        };
+        let idx = match select(&native) {
+            Ok(i) if i < native.len() => i,
+            Ok(_) => 0,
+            Err(e) => {
+                cap.stop();
+                return Err(e);
+            }
+        };
+        let mode = native[idx].clone();
+        cap.native = native;
+        let compressed = !mode.format.is_uncompressed();
+        let r: std::result::Result<(IMFSourceReader, FrameInfo), String> = unsafe {
+            (|| {
+                let mut attrs: Option<IMFAttributes> = None;
+                MFCreateAttributes(&mut attrs, 6).map_err(ctx("attributes"))?;
+                let attrs = attrs.unwrap();
+                let set = |k: &GUID, v: u32| attrs.SetUINT32(k, v).map_err(ctx("attributes"));
+                attrs.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &cb).map_err(ctx("attributes"))?;
+                set(&MF_LOW_LATENCY, 1)?;
+                set(&MF_SOURCE_READER_DISABLE_CAMERA_PLUGINS, 1)?;
+                set(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 0)?;
+                set(&MF_READWRITE_DISABLE_CONVERTERS, if compressed { 0 } else { 1 })?;
+                let reader = MFCreateSourceReaderFromMediaSource(&source, &attrs).map_err(ctx("create source reader"))?;
+                reader.SetStreamSelection(ALL_STREAMS, false).map_err(ctx("select stream"))?;
+                reader.SetStreamSelection(FIRST_VIDEO, true).map_err(ctx("select stream"))?;
+                let info = apply_type(&reader, &mode, compressed, &device.name)?;
+                Ok((reader, info))
+            })()
+        };
+        let (reader, info) = match r {
+            Ok(v) => v,
+            Err(e) => {
+                cap.stop();
+                return Err(e);
+            }
+        };
+        cap.info = info;
+        cap.mode = mode.clone();
+        cap.decoder = compressed;
+        cap.converters = compressed;
+        {
+            let mut st = sh.st.lock().unwrap();
+            st.info = info;
+            st.probe_every = (mode.fps() / 4.0).round().max(1.0) as u64;
+        }
+        sink.stats.reset(mode.frame_interval_ns());
+        sink.stopped.store(false, Ordering::Release);
+        *sh.reader.lock().unwrap() = Some(SendReader(reader.clone()));
+        cap.reader = Some(reader.clone());
+        if let Err(e) = unsafe { reader.ReadSample(FIRST_VIDEO, 0, None, None, None, None) } {
+            cap.stop();
+            return Err(describe_hr(e.code()));
+        }
+        // Wait briefly for the first frame (or an async error such as "device in use") so the
+        // caller gets a meaningful result. A card that streams nothing (no signal) just times out.
+        sh.first.wait(1500);
+        if sh.failed.load(Ordering::Acquire) {
+            let msg = sh.last_error.lock().map(|e| e.clone()).unwrap_or_default();
+            cap.stop();
+            return Err(if msg.is_empty() { "Capture failed to start".into() } else { msg });
+        }
+        crate::zlog!(
+            "capture: streaming {} {} -> {:?} {}x{} (visible h {}){}",
+            device.name,
+            mode.key(),
+            info.format,
+            info.width,
+            info.alloc_height,
+            info.height,
+            if compressed { " via MJPEG decoder" } else { "" }
+        );
+        Ok(cap)
+    }
+
+    /// Switch the RUNNING stream to another mode without closing the device (no Windows
+    /// camera on/off notification): fence off requests, flush, SetCurrentMediaType, resume.
+    /// Fails (caller reopens) only for MJPEG on a reader created without converters.
+    pub fn set_mode(&mut self, mode: &VideoMode) -> std::result::Result<(), String> {
+        let t0 = clock::now_ns();
+        let reader = self.reader.clone().ok_or("capture not open")?;
+        let compressed = !mode.format.is_uncompressed();
+        if compressed && !self.converters {
+            return Err(format!("{} needs the MJPEG decoder (reader has converters off)", mode.key()));
+        }
+        let sh = self.sh.clone();
+        {
+            let _g = sh.reader.lock().unwrap();
+            sh.switching.store(true, Ordering::Release);
+        }
+        unsafe {
+            if reader.Flush(FIRST_VIDEO).is_ok() {
+                sh.flushed.wait(1000);
+            }
+        }
+        let info = match unsafe { apply_type(&reader, mode, compressed, &self.device.name) } {
+            Ok(i) => i,
+            Err(e) => {
+                sh.switching.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+        {
+            let mut st = sh.st.lock().unwrap();
+            st.info = info;
+            st.seq = 0;
+            st.probe_every = (mode.fps() / 4.0).round().max(1.0) as u64;
+        }
+        sh.sink.mailbox.clear();
+        sh.sink.stats.reset(mode.frame_interval_ns());
+        self.mode = mode.clone();
+        self.info = info;
+        self.decoder = compressed;
+        {
+            let g = sh.reader.lock().unwrap();
+            sh.switching.store(false, Ordering::Release);
+            if let Some(r) = g.as_ref() {
+                unsafe { r.0.ReadSample(FIRST_VIDEO, 0, None, None, None, None) }.map_err(|e| describe_hr(e.code()))?;
+            }
+        }
+        crate::zlog!(
+            "capture: switched in place to {} -> {:?} {}x{} in {:.0} ms (device stays open)",
+            mode.key(),
+            info.format,
+            info.width,
+            info.height,
+            clock::ms(clock::now_ns() - t0)
+        );
+        Ok(())
+    }
+}
+
+/// Native modes straight from the media source's first video stream (no source reader).
+unsafe fn native_modes_of_source(src: &IMFMediaSource) -> Result<Vec<VideoMode>> {
+    unsafe {
+        let pd = src.CreatePresentationDescriptor()?;
+        let mut out = Vec::new();
+        for i in 0..pd.GetStreamDescriptorCount()? {
+            let mut selected = windows::core::BOOL(0);
+            let mut sd: Option<IMFStreamDescriptor> = None;
+            pd.GetStreamDescriptorByIndex(i, &mut selected, &mut sd)?;
+            let Some(sd) = sd else { continue };
+            let h = sd.GetMediaTypeHandler()?;
+            if h.GetMajorType()? != MFMediaType_Video {
+                continue;
+            }
+            for j in 0..h.GetMediaTypeCount()? {
+                out.push(mode_from_type(&h.GetMediaTypeByIndex(j)?, j));
+            }
+            break;
+        }
+        Ok(out)
+    }
+}
+
+/// Configure the reader's output for `mode` (native type; MJPEG: native type + decoder to YUY2/NV12).
+unsafe fn apply_type(reader: &IMFSourceReader, mode: &VideoMode, compressed: bool, device_name: &str) -> std::result::Result<FrameInfo, String> {
+    unsafe {
+        let native = find_native_type(reader, mode).map_err(|_| format!("Mode {} is not offered by {device_name}", mode.key()))?;
+        let rex: IMFSourceReaderEx = reader.cast().map_err(ctx("source reader ex"))?;
+        if compressed {
+            rex.SetNativeMediaType(FIRST_VIDEO, &native).map_err(ctx("set native type"))?;
+            let mut ok = false;
+            for sub in [MFVideoFormat_YUY2, MFVideoFormat_NV12] {
+                let out = MFCreateMediaType().map_err(ctx("media type"))?;
+                out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(ctx("media type"))?;
+                out.SetGUID(&MF_MT_SUBTYPE, &sub).map_err(ctx("media type"))?;
+                if reader.SetCurrentMediaType(FIRST_VIDEO, None, &out).is_ok() {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                return Err("No MJPEG decoder could output YUY2 or NV12".to_string());
+            }
+        } else {
+            reader.SetCurrentMediaType(FIRST_VIDEO, None, &native).map_err(ctx("set media type"))?;
+        }
+        let cur = reader.GetCurrentMediaType(FIRST_VIDEO).map_err(ctx("get media type"))?;
+        let info = info_from_type(&cur);
+        if !matches!(info.format, PixelFormat::Yuy2 | PixelFormat::Nv12 | PixelFormat::Uyvy) {
+            return Err(format!("Unsupported output format {:?}", info.format));
+        }
+        Ok(info)
     }
 }
 
@@ -563,129 +853,30 @@ impl CaptureBackend for Capture {
             .collect()
     }
 
+    /// Activates the device (counted). The app avoids this: `open_with` reads the modes itself.
     fn list_modes(device: &DeviceInfo) -> std::result::Result<Vec<VideoMode>, String> {
         unsafe {
             let a = find_activate(device).map_err(|_| format!("device not found: {}", device.name))?;
             let src: IMFMediaSource = a.ActivateObject().map_err(ctx("activate device"))?;
-            let reader = MFCreateSourceReaderFromMediaSource(&src, None).map_err(ctx("create source reader"))?;
-            let modes = read_native_modes(&reader);
+            note_open(&device.name, "list modes");
+            let reader = MFCreateSourceReaderFromMediaSource(&src, None).map_err(ctx("create source reader"));
+            let modes = reader.as_ref().map(read_native_modes).unwrap_or_default();
             drop(reader);
             let _ = src.Shutdown();
             let _ = a.ShutdownObject();
+            note_close(&device.name);
             Ok(modes)
         }
     }
 
     fn open(device: &DeviceInfo, mode: &VideoMode, sink: Arc<CaptureSink<Frame>>) -> std::result::Result<Self, String> {
-        ensure_mf().map_err(ctx("MFStartup"))?;
-        let compressed = !mode.format.is_uncompressed();
-        let act = find_activate(device).map_err(|_| format!("Capture device not found: {}", device.name))?;
-        let source: IMFMediaSource = unsafe { act.ActivateObject() }.map_err(ctx("activate device"))?;
-        let fps = mode.fps().max(1.0);
-        let sh = Arc::new(Shared {
-            sink: sink.clone(),
-            reader: Mutex::new(None),
-            st: Mutex::new(CbState {
-                info: FrameInfo { format: mode.format, width: mode.width, height: mode.height, alloc_height: mode.height, stride: 0 },
-                seq: 0,
-                probe_every: (fps / 4.0).round().max(1.0) as u64,
-            }),
-            stopped: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            last_error: Mutex::new(String::new()),
-            ts_source: AtomicU8::new(0),
-            flushed: util::Event::new_auto(),
-            first: util::Event::new_manual(),
-        });
-        let cb: IMFSourceReaderCallback = ReaderCallback { sh: sh.clone() }.into();
-        let mut cap = Capture {
-            sh: sh.clone(),
-            _cb: cb.clone(),
-            reader: None,
-            source: Some(source.clone()),
-            activate: Some(act),
-            info: FrameInfo { format: mode.format, width: mode.width, height: mode.height, alloc_height: mode.height, stride: 0 },
-            mode: mode.clone(),
-            decoder: compressed,
-        };
-        let r: std::result::Result<(IMFSourceReader, FrameInfo), String> = unsafe {
-            (|| {
-                let mut attrs: Option<IMFAttributes> = None;
-                MFCreateAttributes(&mut attrs, 6).map_err(ctx("attributes"))?;
-                let attrs = attrs.unwrap();
-                let set = |k: &GUID, v: u32| attrs.SetUINT32(k, v).map_err(ctx("attributes"));
-                attrs.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &cb).map_err(ctx("attributes"))?;
-                set(&MF_LOW_LATENCY, 1)?;
-                set(&MF_SOURCE_READER_DISABLE_CAMERA_PLUGINS, 1)?;
-                set(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 0)?;
-                set(&MF_READWRITE_DISABLE_CONVERTERS, if compressed { 0 } else { 1 })?;
-                let reader = MFCreateSourceReaderFromMediaSource(&source, &attrs).map_err(ctx("create source reader"))?;
-                reader.SetStreamSelection(ALL_STREAMS, false).map_err(ctx("select stream"))?;
-                reader.SetStreamSelection(FIRST_VIDEO, true).map_err(ctx("select stream"))?;
-                let native = find_native_type(&reader, mode).map_err(|_| format!("Mode {} is not offered by {}", mode.key(), device.name))?;
-                if compressed {
-                    let rex: IMFSourceReaderEx = reader.cast().map_err(ctx("source reader ex"))?;
-                    rex.SetNativeMediaType(FIRST_VIDEO, &native).map_err(ctx("set native type"))?;
-                    let mut ok = false;
-                    for sub in [MFVideoFormat_YUY2, MFVideoFormat_NV12] {
-                        let out = MFCreateMediaType().map_err(ctx("media type"))?;
-                        out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(ctx("media type"))?;
-                        out.SetGUID(&MF_MT_SUBTYPE, &sub).map_err(ctx("media type"))?;
-                        if reader.SetCurrentMediaType(FIRST_VIDEO, None, &out).is_ok() {
-                            ok = true;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        return Err("No MJPEG decoder could output YUY2 or NV12".to_string());
-                    }
-                } else {
-                    reader.SetCurrentMediaType(FIRST_VIDEO, None, &native).map_err(ctx("set media type"))?;
-                }
-                let cur = reader.GetCurrentMediaType(FIRST_VIDEO).map_err(ctx("get media type"))?;
-                let info = info_from_type(&cur);
-                if !matches!(info.format, PixelFormat::Yuy2 | PixelFormat::Nv12 | PixelFormat::Uyvy) {
-                    return Err(format!("Unsupported output format {:?}", info.format));
-                }
-                Ok((reader, info))
-            })()
-        };
-        let (reader, info) = match r {
-            Ok(v) => v,
-            Err(e) => {
-                cap.stop();
-                return Err(e);
-            }
-        };
-        cap.info = info;
-        sh.st.lock().unwrap().info = info;
-        sink.stats.reset(mode.frame_interval_ns());
-        sink.stopped.store(false, Ordering::Release);
-        *sh.reader.lock().unwrap() = Some(SendReader(reader.clone()));
-        cap.reader = Some(reader.clone());
-        if let Err(e) = unsafe { reader.ReadSample(FIRST_VIDEO, 0, None, None, None, None) } {
-            cap.stop();
-            return Err(describe_hr(e.code()));
-        }
-        // Wait briefly for the first frame (or an async error such as "device in use") so the
-        // caller gets a meaningful result. A card that streams nothing (no signal) just times out.
-        sh.first.wait(1500);
-        if sh.failed.load(Ordering::Acquire) {
-            let msg = sh.last_error.lock().map(|e| e.clone()).unwrap_or_default();
-            cap.stop();
-            return Err(if msg.is_empty() { "Capture failed to start".into() } else { msg });
-        }
-        crate::zlog!(
-            "capture: opened {} {} -> {:?} {}x{} (visible h {}){}",
-            device.name,
-            mode.key(),
-            info.format,
-            info.width,
-            info.alloc_height,
-            info.height,
-            if compressed { " via MJPEG decoder" } else { "" }
-        );
-        Ok(cap)
+        let want = mode.clone();
+        Capture::open_with(device, sink, &move |native: &[VideoMode]| {
+            native
+                .iter()
+                .position(|m| m.width == want.width && m.height == want.height && m.format == want.format && (m.fps() - want.fps()).abs() < 0.5)
+                .ok_or_else(|| format!("Mode {} is not offered by the device", want.key()))
+        })
     }
 
     fn stop(&mut self) {
@@ -707,6 +898,7 @@ impl CaptureBackend for Capture {
         }
         if let Some(a) = self.activate.take() {
             let _ = unsafe { a.ShutdownObject() };
+            note_close(&self.device.name);
         }
         sh.sink.mailbox.clear();
     }

@@ -11,22 +11,29 @@ use crate::core::signal::{SignalDetector, SignalState};
 use crate::platform::{CaptureBackend, CaptureSink, Options};
 use std::sync::Arc;
 
-/// Find the device + mode a CLI tool should use (CLI --mode, then the remembered mode).
-pub fn resolve(opts: &Options, cfg: &Config) -> Result<(DeviceInfo, VideoMode), String> {
+/// Open the device a CLI tool should use (CLI --mode, then the remembered mode) with a single
+/// device activation (modes are read from that same activation).
+pub fn open_cli(opts: &Options, cfg: &Config, sink: Arc<CaptureSink<Frame>>) -> Result<(Capture, DeviceInfo, VideoMode), String> {
     let devs = Capture::list_devices();
     let dev = super::pick_device(&devs, &cfg.device).ok_or("No capture device found")?;
-    let native = Capture::list_modes(&dev)?;
     let wanted = opts.mode.clone().or_else(|| (!cfg.device.mode.is_empty()).then(|| cfg.device.mode.clone()));
-    if let Some(k) = &opts.mode {
-        if !native.iter().any(|m| m.key().eq_ignore_ascii_case(k)) {
-            let mut keys: Vec<String> = modes::dedupe(native.clone()).iter().map(|m| m.key()).collect();
-            keys.truncate(40);
-            return Err(format!("Mode {k} not offered by {}. Some valid keys: {}", dev.name, keys.join(", ")));
+    let strict = opts.mode.is_some();
+    let name = dev.name.clone();
+    let cap = Capture::open_with(&dev, sink, &|native: &[VideoMode]| {
+        if let Some(k) = &wanted {
+            if let Some(i) = native.iter().position(|m| m.key().eq_ignore_ascii_case(k)) {
+                return Ok(i);
+            }
+            if strict {
+                let mut keys: Vec<String> = modes::dedupe(native.to_vec()).iter().map(|m| m.key()).collect();
+                keys.truncate(40);
+                return Err(format!("Mode {k} not offered by {name}. Some valid keys: {}", keys.join(", ")));
+            }
         }
-    }
-    let key = wanted.and_then(|k| native.iter().find(|m| m.key().eq_ignore_ascii_case(&k)).map(|m| m.key()));
-    let i = modes::select_mode(&native, key.as_deref()).ok_or("Device reports no modes")?;
-    Ok((dev, native[i].clone()))
+        modes::select_mode(native, None).ok_or_else(|| "Device reports no modes".to_string())
+    })?;
+    let mode = cap.mode().clone();
+    Ok((cap, dev, mode))
 }
 
 fn pct(v: &mut [f64], p: f64) -> f64 {
@@ -68,28 +75,21 @@ pub fn run_bench(opts: &Options) -> i32 {
     let _com = ComGuard::init_mta();
     let secs = opts.bench_secs.unwrap_or(10).max(2);
     let cfg = Config::load();
-    let (dev, mode) = match resolve(opts, &cfg) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("bench: {e}");
-            return 1;
-        }
-    };
     let evt = Arc::new(Event::new_auto());
     let e2 = evt.clone();
     let sink: Arc<CaptureSink<Frame>> =
         Arc::new(CaptureSink::new(Box::new(move || e2.set()), SignalDetector::new(clock::now_ns(), &cfg.auto.no_signal_fingerprints)));
     let t_open = clock::now_ns();
-    let cap = match Capture::open(&dev, &mode, sink.clone()) {
-        Ok(c) => c,
+    let (cap, dev, mode) = match open_cli(opts, &cfg, sink.clone()) {
+        Ok(v) => v,
         Err(e) => {
-            println!("bench: open {} failed: {e}", mode.key());
+            crate::zlog!("bench: open failed: {e}");
             return 1;
         }
     };
     let open_ms = clock::ms(clock::now_ns() - t_open);
     let info = cap.info();
-    println!(
+    crate::zlog!(
         "bench: {} {} -> {:?} {}x{}{} (open {:.0} ms), warming up 1 s, measuring {} s...",
         dev.name,
         mode.key(),
@@ -116,7 +116,20 @@ pub fn run_bench(opts: &Options) -> i32 {
     let cpu0 = util::process_cpu_ns();
     let t0 = clock::now_ns();
     let end = t0 + secs as u64 * 1_000_000_000;
+    let (mut polls, mut present_polls, mut sd_min, mut sd_max, mut next_poll) = (0u32, 0u32, f32::MAX, 0f32, t0);
     while clock::now_ns() < end {
+        let pn = clock::now_ns();
+        if pn >= next_poll {
+            next_poll = pn + 250_000_000;
+            if let Ok(d) = sink.signal.lock() {
+                polls += 1;
+                present_polls += (d.state(pn).0 == SignalState::Present) as u32;
+                if let Some(p) = d.last_probe() {
+                    sd_min = sd_min.min(p.stddev);
+                    sd_max = sd_max.max(p.stddev);
+                }
+            }
+        }
         if !evt.wait(200) {
             continue;
         }
@@ -141,7 +154,7 @@ pub fn run_bench(opts: &Options) -> i32 {
             copies.push(clock::ms(clock::now_ns() - c0));
         }
         for e in sink.take_events() {
-            println!("bench: capture event {e:?}");
+            crate::zlog!("bench: capture event {e:?}");
         }
     }
     let wall = (clock::now_ns() - t0) as f64 / 1e9;
@@ -151,9 +164,10 @@ pub fn run_bench(opts: &Options) -> i32 {
     let (imin, imax) = (intervals.iter().cloned().fold(f64::MAX, f64::min), intervals.iter().cloned().fold(0.0, f64::max));
     let ts = cap.timestamp_source();
     drop(cap);
-    println!("bench: RESULT {}", mode.key());
-    println!("  frames          {} in {:.1} s = {:.2} fps (nominal {:.2}), missed by consumer {}, signal {:?}", frames, wall, frames as f64 / wall, mode.fps(), missed, state);
-    println!(
+    crate::zlog!("bench: RESULT {}", mode.key());
+    crate::zlog!("  frames          {} in {:.1} s = {:.2} fps (nominal {:.2}), missed by consumer {}, signal {:?}", frames, wall, frames as f64 / wall, mode.fps(), missed, state);
+    crate::zlog!("  signal polls    Present in {present_polls}/{polls} (4 Hz), probe luma stddev {:.2}..{:.2} (uniform threshold 3.0)", if sd_min == f32::MAX { 0.0 } else { sd_min }, sd_max);
+    crate::zlog!(
         "  interval        avg {:.3} ms, jitter (sd) {:.3} ms, min {:.3}, max {:.3}, late(>1.5x) {}",
         mean(&intervals),
         stddev(&intervals),
@@ -162,10 +176,10 @@ pub fn run_bench(opts: &Options) -> i32 {
         late
     );
     if ages.is_empty() {
-        println!("  os-capture      n/a (timestamp source: {})", ts.name());
+        crate::zlog!("  os-capture      n/a (timestamp source: {})", ts.name());
     } else {
         let a = mean(&ages);
-        println!(
+        crate::zlog!(
             "  os-capture      avg {:.3} ms, p50 {:.3}, p99 {:.3}, max {:.3}  [device timestamp -> callback; source: {}]",
             a,
             pct(&mut ages.clone(), 0.5),
@@ -174,10 +188,10 @@ pub fn run_bench(opts: &Options) -> i32 {
             ts.name()
         );
     }
-    println!("  callback->take  avg {:.3} ms, p99 {:.3} ms", mean(&wakes), pct(&mut wakes, 0.99));
-    println!("  lock+memcpy     avg {:.3} ms, p99 {:.3} ms ({:.2} MB/frame)", mean(&copies), pct(&mut copies.clone(), 0.99), bytes as f64 / 1e6);
-    println!("  process CPU     {:.1}% of one core ({:.1}% of {} logical CPUs)", cpu / wall * 100.0, cpu / wall * 100.0 / util::cpu_count() as f64, util::cpu_count());
-    println!(
+    crate::zlog!("  callback->take  avg {:.3} ms, p99 {:.3} ms", mean(&wakes), pct(&mut wakes, 0.99));
+    crate::zlog!("  lock+memcpy     avg {:.3} ms, p99 {:.3} ms ({:.2} MB/frame)", mean(&copies), pct(&mut copies.clone(), 0.99), bytes as f64 / 1e6);
+    crate::zlog!("  process CPU     {:.1}% of one core ({:.1}% of {} logical CPUs)", cpu / wall * 100.0, cpu / wall * 100.0 / util::cpu_count() as f64, util::cpu_count());
+    crate::zlog!(
         "TABLE | {:<22} | {:>6.2} fps | int {:>6.3} sd {:>5.3} ms | late {:>3} | os-cap {} ms | lock+copy {:>5.3} ms | cpu {:>5.1}% core |",
         mode.key(),
         frames as f64 / wall,
@@ -196,17 +210,10 @@ pub fn run_bench(opts: &Options) -> i32 {
 pub fn run_screenshot(opts: &Options, path: &str) -> i32 {
     let _com = ComGuard::init_mta();
     let cfg = Config::load();
-    let (dev, mode) = match resolve(opts, &cfg) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("screenshot: {e}");
-            return 1;
-        }
-    };
     let mut renderer = match Renderer::new(None) {
         Ok(r) => r,
         Err(e) => {
-            println!("screenshot: D3D11 init failed: {e}");
+            crate::zlog!("screenshot: D3D11 init failed: {e}");
             return 1;
         }
     };
@@ -214,53 +221,59 @@ pub fn run_screenshot(opts: &Options, path: &str) -> i32 {
     let e2 = evt.clone();
     let sink: Arc<CaptureSink<Frame>> =
         Arc::new(CaptureSink::new(Box::new(move || e2.set()), SignalDetector::new(clock::now_ns(), &cfg.auto.no_signal_fingerprints)));
-    let cap = match Capture::open(&dev, &mode, sink.clone()) {
-        Ok(c) => c,
+    let (cap, dev, mode) = match open_cli(opts, &cfg, sink.clone()) {
+        Ok(v) => v,
         Err(e) => {
-            println!("screenshot: open {} failed: {e}", mode.key());
+            crate::zlog!("screenshot: open failed: {e}");
             return 1;
         }
     };
-    println!("screenshot: {} {}, waiting for a frame with signal (max 15 s)...", dev.name, mode.key());
+    crate::zlog!("screenshot: {} {}, waiting for a frame with signal (max 15 s)...", dev.name, mode.key());
     let deadline = clock::now_ns() + 15_000_000_000;
-    let mut last_state = SignalState::Unknown;
+    let mut last_state = (SignalState::Unknown, None);
+    let mut last_probe = None;
+    let save = |renderer: &mut Renderer, f: &Frame| -> Result<String, String> {
+        let (w, h, bgra) = renderer.upload(f).and_then(|_| renderer.snapshot_bgra(cfg.video.range)).map_err(|e| util::hr_text(&e))?;
+        let img = Image { width: w, height: h, bgra };
+        screenshot::save_png(&img, std::path::Path::new(path))?;
+        Ok(screenshot::describe(&img))
+    };
     while clock::now_ns() < deadline {
         if !evt.wait(250) {
             continue;
         }
         if let Some(e) = sink.take_events().into_iter().next() {
-            println!("screenshot: capture failed: {e:?}");
+            crate::zlog!("screenshot: capture failed: {e:?}");
             return 1;
         }
-        let state = sink.signal.lock().map(|d| d.state(clock::now_ns()).0).unwrap_or(SignalState::Unknown);
+        let (state, probe) = sink.signal.lock().map(|d| (d.state(clock::now_ns()), d.last_probe())).unwrap_or(((SignalState::Unknown, None), None));
         last_state = state;
-        if state != SignalState::Present {
+        last_probe = probe;
+        if state.0 != SignalState::Present {
             continue;
         }
         let Some(f) = sink.mailbox.take() else { continue };
-        let r = renderer.upload(&f).and_then(|_| renderer.snapshot_bgra(cfg.video.range));
+        let r = save(&mut renderer, &f);
         drop(f);
         drop(cap);
         return match r {
-            Ok((w, h, bgra)) => {
-                let img = Image { width: w, height: h, bgra };
-                match screenshot::save_png(&img, std::path::Path::new(path)) {
-                    Ok(()) => {
-                        println!("screenshot: saved {path} ({})", screenshot::describe(&img));
-                        0
-                    }
-                    Err(e) => {
-                        println!("screenshot: save failed: {e}");
-                        1
-                    }
-                }
+            Ok(d) => {
+                crate::zlog!("screenshot: saved {path} ({d})");
+                0
             }
             Err(e) => {
-                println!("screenshot: render failed: {e}");
+                crate::zlog!("screenshot: failed: {e}");
                 1
             }
         };
     }
-    println!("screenshot: no frame with signal within 15 s (last state {last_state:?})");
+    // No signal: still save the newest frame (if any) so the user can see what the card shows.
+    crate::zlog!("screenshot: no frame with signal within 15 s (state {:?}, reason {:?}, probe {:?})", last_state.0, last_state.1, last_probe);
+    if let Some(f) = sink.mailbox.take() {
+        match save(&mut renderer, &f) {
+            Ok(d) => crate::zlog!("screenshot: saved the last (no-signal) frame anyway: {path} ({d})"),
+            Err(e) => crate::zlog!("screenshot: failed: {e}"),
+        }
+    }
     2
 }

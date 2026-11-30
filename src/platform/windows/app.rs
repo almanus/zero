@@ -24,10 +24,9 @@ use crate::core::hotkeys::{HotkeyMap, Key, Mods};
 use crate::core::modes::{self, DeviceInfo, VideoMode};
 use crate::core::signal::{AutoEvent, AutoLauncher, LossReason, SignalDetector, SignalState};
 use crate::core::stats::{PresentTiming, StatsSnapshot};
-use crate::core::ui_model::{self, RuntimeInfo, Section, UiAction};
+use crate::core::ui_model::{self, RuntimeInfo, Section, SettingId, UiAction, Value};
 use crate::platform::{AudioBackend, CaptureBackend, CaptureEvent, CaptureSink, Options};
 use crate::zlog;
-use std::collections::HashMap;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -133,6 +132,8 @@ struct RenderInit {
     overlay: Overlay,
     sections: Arc<Vec<Section>>,
     autohide_ms: u32,
+    /// Log render-side timing every 10 s (soak runs).
+    verbose: bool,
 }
 
 fn render_main(mut c: RenderInit) {
@@ -181,6 +182,8 @@ fn render_main(mut c: RenderInit) {
     let mut last_err_log = 0u64;
     let mut pres_mode = String::new();
     let mut pres_mode_at = 0u64;
+    let mut verbose_at = clock::now_ns();
+    let (mut v_upload_ns, mut v_present_ns, mut v_frames) = (0u64, 0u64, 0u64);
     let log_err =|last: &mut u64, what: &str| {
         let now = clock::now_ns();
         if now.saturating_sub(*last) > 2_000_000_000 {
@@ -335,7 +338,8 @@ fn render_main(mut c: RenderInit) {
         let mut timing = None;
         if let Some(f) = frame {
             match r.upload(&f) {
-                Ok(_) => {
+                Ok(dt) => {
+                    v_upload_ns += dt;
                     timing = Some(PresentTiming { arrival_ns: f.arrival_ns, upload_done_ns: clock::now_ns(), present_ns: 0, device_age_ns: f.device_age_ns });
                 }
                 Err(e) => log_err(&mut last_err_log, &format!("upload failed: {}", util::hr_text(&e))),
@@ -400,9 +404,25 @@ fn render_main(mut c: RenderInit) {
             }
         }
         ui_drawn = ui_wants;
+        let t_present = clock::now_ns();
         let hr = r.present(c.params.present);
         let tp = clock::now_ns();
         last_present = tp;
+        if c.verbose && timing.is_some() {
+            v_present_ns += tp - t_present;
+            v_frames += 1;
+            if tp.saturating_sub(verbose_at) >= 10_000_000_000 {
+                zlog!(
+                    "render: {} frames, upload {} {:.3} ms CPU avg, Present() call {:.3} ms avg, presentation: {}",
+                    v_frames,
+                    r.method.name(),
+                    v_upload_ns as f64 / v_frames as f64 / 1e6,
+                    v_present_ns as f64 / v_frames as f64 / 1e6,
+                    pres_mode
+                );
+                (v_upload_ns, v_present_ns, v_frames, verbose_at) = (0, 0, 0, tp);
+            }
+        }
         need_redraw = false;
         if DXGI_DEVICE_LOST.contains(&hr.0) {
             zlog!("render: device lost ({:#x}), recreating", hr.0 as u32);
@@ -449,92 +469,121 @@ fn render_main(mut c: RenderInit) {
 }
 
 // ------------------------------------------------------------------------------------------
-// Capture sessions
+// The capture session (one per app, shared by watcher and viewer)
 // ------------------------------------------------------------------------------------------
 
-/// A capture session. Opening runs on a worker thread (device activation takes ~100 ms and a
-/// card without HDMI signal streams nothing, so `Capture::open` waits up to 1.5 s for a first
-/// frame): the window and tray never block on it.
-struct Session {
-    cap: Option<Capture>,
-    sink: Arc<CaptureSink<Frame>>,
-    device: Option<DeviceInfo>,
-    mode: Option<VideoMode>,
-    error: String,
-    pending: Option<Receiver<OpenResult>>,
-    /// A restart was requested while an open was still pending.
-    reopen: bool,
-    retry_at: Option<u64>,
-}
-
-impl Session {
-    fn idle() -> Session {
-        Session {
-            cap: None,
-            sink: Arc::new(CaptureSink::new(Box::new(|| {}), SignalDetector::new(0, &[]))),
-            device: None,
-            mode: None,
-            error: String::new(),
-            pending: None,
-            reopen: false,
-            retry_at: None,
-        }
-    }
-    fn stop(&mut self) {
-        self.pending = None; // a late result is dropped (and its capture stopped) by the worker's failed send
-        if let Some(mut c) = self.cap.take() {
-            c.stop();
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Purpose {
+/// What the open device is used for. Switching role changes the media type IN PLACE on the
+/// running source reader: the device is never closed/reopened for it (every close/open can
+/// show Windows' "camera off / camera on" notification).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
     Viewer,
     Watch,
 }
 
+/// The app's single capture session. Opening runs on a worker thread (activation ~100 ms, and
+/// `Capture::open_with` waits up to 1.5 s for a first frame), so the UI never blocks on it.
+struct Session {
+    cap: Option<Capture>,
+    sink: Arc<CaptureSink<Frame>>,
+    error: String,
+    pending: Option<Receiver<OpenResult>>,
+    retry_at: Option<u64>,
+    /// Reopen backoff after a real failure: 1, 2, 4, 8, 10 s (reset after a successful open).
+    backoff_ms: u64,
+    /// Developer synthetic source (ZERO_FAKE_SOURCE) instead of a device (viewer only).
+    fake: Option<super::fake::FakeSource>,
+}
+
+impl Session {
+    fn new() -> Session {
+        Session {
+            cap: None,
+            sink: Arc::new(CaptureSink::new(Box::new(|| {}), SignalDetector::new(0, &[]))),
+            error: String::new(),
+            pending: None,
+            retry_at: None,
+            backoff_ms: 1000,
+            fake: None,
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.cap.is_some() || self.fake.is_some()
+    }
+    fn close(&mut self) {
+        self.pending = None; // a late result is dropped (and its capture stopped) by the worker's failed send
+        self.fake = None;
+        if let Some(mut c) = self.cap.take() {
+            c.stop();
+        }
+    }
+    /// Schedule a reopen after a failure with exponential backoff.
+    fn fail(&mut self, now: u64, msg: String) {
+        self.close();
+        zlog!("capture: {msg} - retrying in {:.0} s", self.backoff_ms as f64 / 1000.0);
+        self.error = msg;
+        self.retry_at = Some(now + self.backoff_ms * 1_000_000);
+        self.backoff_ms = (self.backoff_ms * 2).min(10_000);
+    }
+    fn device_name(&self) -> Option<String> {
+        self.cap.as_ref().map(|c| c.device().name.clone()).or_else(|| self.fake.as_ref().map(|_| "Synthetic source".to_string()))
+    }
+    fn mode(&self) -> Option<VideoMode> {
+        self.cap.as_ref().map(|c| c.mode().clone()).or_else(|| self.fake.as_ref().map(|_| super::fake::mode()))
+    }
+}
+
 struct OpenRequest {
-    purpose: Purpose,
     device_cfg: crate::core::config::DeviceCfg,
+    role: Role,
     preferred: Option<String>,
-    cached: HashMap<String, Vec<VideoMode>>,
-    refresh: bool,
+    force_watch_mode: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LearnPhase {
+    /// Collect fingerprints in the viewer's own mode.
+    Viewer,
+    /// Then in the watcher's (cheap) mode, which scales the card's screen differently.
+    Watch,
+}
+
+/// "Learn no-signal screen": the card's idle screen may blink and is fingerprinted per mode,
+/// so collect every non-uniform fingerprint for a few seconds in both modes (switched in place).
+struct LearnJob {
+    phase: LearnPhase,
+    until: u64,
+    prints: Vec<u64>,
 }
 
 struct OpenResult {
     devices: Vec<DeviceInfo>,
-    device: Option<DeviceInfo>,
-    native: Vec<VideoMode>,
-    mode: Option<VideoMode>,
     cap: Result<Capture, String>,
+}
+
+/// Mode policy shared by the open worker and in-place switches.
+fn target_mode(native: &[VideoMode], role: Role, preferred: Option<&str>, force_watch: bool) -> Option<VideoMode> {
+    let idx = match role {
+        Role::Viewer if !force_watch => {
+            let key = preferred.and_then(|k| native.iter().find(|m| m.key().eq_ignore_ascii_case(k)).map(|m| m.key()));
+            modes::select_mode(native, key.as_deref())
+        }
+        _ => modes::select_watch_mode(native),
+    };
+    idx.map(|i| native[i].clone())
 }
 
 fn open_worker(req: OpenRequest, sink: Arc<CaptureSink<Frame>>) -> OpenResult {
     let _com = ComGuard::init_mta();
-    let devices = Capture::list_devices();
-    let fail = |devices, device, native, mode, e: String| OpenResult { devices, device, native, mode, cap: Err(e) };
+    let devices = Capture::list_devices(); // enumeration only, does not open the device
     let Some(dev) = super::pick_device(&devices, &req.device_cfg) else {
-        return fail(devices, None, vec![], None, "No capture device connected".into());
+        return OpenResult { devices, cap: Err("No capture device connected".into()) };
     };
-    let native = match req.cached.get(&dev.id).filter(|m| !req.refresh && !m.is_empty()) {
-        Some(m) => m.clone(),
-        None => match Capture::list_modes(&dev) {
-            Ok(m) if !m.is_empty() => m,
-            Ok(_) => return fail(devices, Some(dev.clone()), vec![], None, format!("{} reports no video modes", dev.name)),
-            Err(e) => return fail(devices, Some(dev), vec![], None, e),
-        },
-    };
-    let idx = match req.purpose {
-        Purpose::Viewer => {
-            let key = req.preferred.and_then(|k| native.iter().find(|m| m.key().eq_ignore_ascii_case(&k)).map(|m| m.key()));
-            modes::select_mode(&native, key.as_deref())
-        }
-        Purpose::Watch => modes::select_watch_mode(&native),
-    };
-    let mode = native[idx.unwrap_or(0)].clone();
-    let cap = Capture::open(&dev, &mode, sink);
-    OpenResult { devices, device: Some(dev), native, mode: Some(mode), cap }
+    let cap = Capture::open_with(&dev, sink, &|native: &[VideoMode]| {
+        let m = target_mode(native, req.role, req.preferred.as_deref(), req.force_watch_mode).ok_or("device reports no modes")?;
+        Ok(native.iter().position(|n| n.key() == m.key()).unwrap_or(0))
+    });
+    OpenResult { devices, cap }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -544,7 +593,6 @@ fn open_worker(req: OpenRequest, sink: Arc<CaptureSink<Frame>>) -> OpenResult {
 struct Viewer {
     hwnd: HWND,
     render: RenderHandle,
-    session: Session,
     audio: Option<AudioBridge>,
     audio_status: String,
     fullscreen: bool,
@@ -556,14 +604,13 @@ struct Viewer {
     last_ls: u64,
     last_soak: u64,
     started: u64,
-    last_stall_restart: u64,
     settings_open: bool,
+    /// Test hook (ZERO_TEST_MODE_SWITCH=KEY): apply a Settings mode change at this time.
+    test_mode_switch: Option<(u64, String)>,
 }
 
 struct Watcher {
-    session: Session,
     last_poll: u64,
-    last_stall_restart: u64,
 }
 
 enum AppMsg {
@@ -610,6 +657,9 @@ struct App {
     rt: RuntimeInfo,
     launcher: AutoLauncher,
     app_wake: Arc<Event>,
+    /// Frame/command wake of the render thread. App-lifetime so the capture sink (which
+    /// outlives viewers) can always signal it.
+    render_wake: Arc<Event>,
     app_tx: Sender<AppMsg>,
     app_rx: Receiver<AppMsg>,
     tray: Option<Tray>,
@@ -617,10 +667,11 @@ struct App {
     instance: Option<Instance>,
     viewer: Option<Viewer>,
     watcher: Option<Watcher>,
-    modes_cache: HashMap<String, Vec<VideoMode>>,
+    session: Session,
     sections: Arc<Vec<Section>>,
     sections_dirty: bool,
     suppress_auto_open: bool,
+    learn: Option<LearnJob>,
     quit: bool,
     exit_code: i32,
 }
@@ -649,6 +700,7 @@ pub fn run(opts: Options) -> i32 {
         launcher: AutoLauncher::new(cfg.auto.enabled, cfg.auto.grace_secs),
         rt,
         app_wake: Arc::new(Event::new_auto()),
+        render_wake: Arc::new(Event::new_auto()),
         app_tx,
         app_rx,
         tray: None,
@@ -656,16 +708,20 @@ pub fn run(opts: Options) -> i32 {
         instance,
         viewer: None,
         watcher: None,
-        modes_cache: HashMap::new(),
+        session: Session::new(),
         sections: Arc::new(Vec::new()),
         sections_dirty: true,
         suppress_auto_open: false,
+        learn: None,
         quit: false,
         exit_code: 0,
         cfg,
         opts,
     };
-    app.main_loop()
+    let code = app.main_loop();
+    let (o, c) = super::capture::device_counts();
+    zlog!("app: device opens {o}, closes {c} this run");
+    code
 }
 
 impl App {
@@ -725,7 +781,8 @@ impl App {
 
     fn shutdown(&mut self) {
         self.close_viewer(false);
-        self.stop_watcher();
+        self.watcher = None;
+        self.session.close();
         self.tray = None;
         let _ = self.cfg.save();
         zlog!("app: exit");
@@ -765,114 +822,174 @@ impl App {
         }
     }
 
-    // ---------------- capture sessions ----------------
+    // ---------------- capture session ----------------
 
-    /// Start opening a capture session on a worker thread. Frames go to the returned
-    /// session's sink as soon as the open completes (see `poll_open`).
-    fn begin_session(&self, purpose: Purpose, wake: Arc<dyn Fn() + Send + Sync>, refresh: bool) -> Session {
-        let sink = Arc::new(CaptureSink::new(Box::new(move || wake()), SignalDetector::new(clock::now_ns(), &self.cfg.auto.no_signal_fingerprints)));
-        let req = OpenRequest {
-            purpose,
-            device_cfg: self.cfg.device.clone(),
-            preferred: match purpose {
-                Purpose::Viewer => self.opts.mode.clone().or_else(|| (!self.cfg.device.mode.is_empty()).then(|| self.cfg.device.mode.clone())),
-                Purpose::Watch => None,
-            },
-            cached: self.modes_cache.clone(),
-            refresh,
-        };
+    /// The role the device should currently serve (None = device closed).
+    fn wanted_role(&self) -> Option<Role> {
+        if self.viewer.is_some() {
+            Some(Role::Viewer)
+        } else if self.watcher.is_some() {
+            Some(Role::Watch)
+        } else {
+            None
+        }
+    }
+
+    fn preferred_key(&self) -> Option<String> {
+        self.opts.mode.clone().or_else(|| (!self.cfg.device.mode.is_empty()).then(|| self.cfg.device.mode.clone()))
+    }
+
+    fn learn_watch_phase(&self) -> bool {
+        self.learn.as_ref().is_some_and(|l| l.phase == LearnPhase::Watch)
+    }
+
+    fn new_sink(&self) -> Arc<CaptureSink<Frame>> {
+        let w = self.render_wake.clone();
+        Arc::new(CaptureSink::new(Box::new(move || w.set()), SignalDetector::new(clock::now_ns(), &self.cfg.auto.no_signal_fingerprints)))
+    }
+
+    /// Start opening the device on a worker thread.
+    fn begin_open(&mut self, role: Role) {
+        let sink = self.new_sink();
+        self.session.sink = sink.clone();
+        self.session.retry_at = None;
+        if let Some(v) = &self.viewer {
+            v.render.send(RenderCmd::Sink(Some(sink.clone())));
+        }
+        if role == Role::Viewer && super::fake::enabled() {
+            zlog!("capture: ZERO_FAKE_SOURCE set, using the synthetic 1080p60 YUY2 source");
+            self.session.fake = Some(super::fake::FakeSource::start(sink));
+            return;
+        }
+        let req = OpenRequest { device_cfg: self.cfg.device.clone(), role, preferred: self.preferred_key(), force_watch_mode: self.learn_watch_phase() };
         let (tx, rx) = channel();
-        let s2 = sink.clone();
         let wake = self.app_wake.clone();
         let _ = std::thread::Builder::new().name("zero-open".into()).spawn(move || {
-            let r = open_worker(req, s2);
+            let r = open_worker(req, sink);
             // If the session was abandoned meanwhile, the send fails and the capture is dropped (stopped) here.
             let _ = tx.send(r);
             wake.set();
         });
-        Session { sink, pending: Some(rx), ..Session::idle() }
+        self.session.pending = Some(rx);
     }
 
-    /// Collect a finished open. Returns true when a result was applied.
-    fn poll_open(&mut self, purpose: Purpose, now: u64) -> bool {
-        let session = match purpose {
-            Purpose::Viewer => self.viewer.as_mut().map(|v| &mut v.session),
-            Purpose::Watch => self.watcher.as_mut().map(|w| &mut w.session),
+    /// Bring the device in line with the wanted role. Never closes/reopens the device for a
+    /// role change: an open device is switched in place. Opens only when nothing is open,
+    /// closes only when nothing needs it.
+    fn sync_capture(&mut self, now: u64) {
+        let Some(role) = self.wanted_role() else {
+            if self.session.is_open() || self.session.pending.is_some() {
+                self.session.close();
+            }
+            self.session.retry_at = None;
+            return;
         };
-        let Some(s) = session else { return false };
-        let Some(rx) = s.pending.as_ref() else { return false };
+        if self.session.fake.is_some() {
+            if role != Role::Viewer {
+                self.session.close();
+            }
+            return;
+        }
+        if self.session.pending.is_some() {
+            return; // poll_open re-syncs when the open completes
+        }
+        let preferred = self.preferred_key();
+        let force_watch = self.learn_watch_phase();
+        let fingerprints = self.cfg.auto.no_signal_fingerprints.clone();
+        if let Some(cap) = self.session.cap.as_mut() {
+            let Some(target) = target_mode(cap.native_modes(), role, preferred.as_deref(), force_watch) else { return };
+            if target.key() == cap.mode().key() {
+                return;
+            }
+            match cap.set_mode(&target) {
+                Ok(()) => {
+                    if let Ok(mut d) = self.session.sink.signal.lock() {
+                        *d = SignalDetector::new(now, &fingerprints);
+                    }
+                    self.on_capture_changed();
+                }
+                Err(e) => {
+                    // Only MJPEG on an uncompressed reader (or a driver refusing the switch)
+                    // lands here: reopen once, immediately.
+                    zlog!("capture: in-place switch to {} failed ({e}), reopening", target.key());
+                    self.session.close();
+                    self.begin_open(role);
+                }
+            }
+            return;
+        }
+        if self.session.retry_at.is_none_or(|t| now >= t) {
+            self.begin_open(role);
+        }
+    }
+
+    /// Collect a finished open.
+    fn poll_open(&mut self, now: u64) {
+        let Some(rx) = self.session.pending.as_ref() else { return };
         let res = match rx.try_recv() {
             Ok(r) => r,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-            Err(_) => OpenResult { devices: vec![], device: None, native: vec![], mode: None, cap: Err("capture open thread died".into()) },
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => OpenResult { devices: vec![], cap: Err("capture open thread died".into()) },
         };
-        s.pending = None;
-        if let Some(d) = &res.device {
-            if !res.native.is_empty() {
-                self.modes_cache.insert(d.id.clone(), res.native.clone());
-            }
-        }
-        let session = match purpose {
-            Purpose::Viewer => &mut self.viewer.as_mut().unwrap().session,
-            Purpose::Watch => &mut self.watcher.as_mut().unwrap().session,
-        };
-        if session.reopen {
-            drop(res);
-            session.reopen = false;
-            match purpose {
-                Purpose::Viewer => self.restart_capture(true),
-                Purpose::Watch => self.restart_watch(true),
-            }
-            return true;
-        }
-        session.device = res.device.clone();
-        session.mode = res.mode.clone();
+        self.session.pending = None;
+        self.rt.devices = res.devices;
         match res.cap {
             Ok(c) => {
-                session.cap = Some(c);
-                session.error.clear();
-                session.retry_at = None;
-            }
-            Err(e) => {
-                zlog!("capture: open failed: {e}");
-                session.retry_at = Some(now + if res.device.is_none() { 2_000_000_000 } else { 1_000_000_000 });
-                session.error = e;
-            }
-        }
-        if let (Some(d), Some(m)) = (&res.device, &res.mode) {
-            let tag = if purpose == Purpose::Watch { "watcher" } else { "viewer" };
-            let ok = session.cap.is_some();
-            zlog!("{tag}: {} {} ({:.1} MB/s){}", d.name, m.key(), m.bandwidth_mb_s(), if ok { "" } else { " - not open" });
-        }
-        if purpose == Purpose::Viewer {
-            self.rt.devices = res.devices;
-            if let (Some(dev), Some(mode)) = (&res.device, &res.mode) {
-                let mut picker = modes::dedupe(res.native.clone());
-                modes::sort_for_picker(&mut picker);
-                self.rt.current_mode = picker.iter().position(|m| m.key() == mode.key());
-                self.rt.modes = picker;
-                self.rt.current_device = self.rt.devices.iter().position(|d| d.id == dev.id);
+                self.session.cap = Some(c);
+                self.session.error.clear();
+                self.session.retry_at = None;
+                self.session.backoff_ms = 1000;
+                let dev = self.session.cap.as_ref().unwrap().device().clone();
                 if self.cfg.device.id != dev.id {
                     self.cfg.device.id = dev.id.clone();
                     self.cfg.device.name = dev.name.clone();
                     let _ = self.cfg.save();
                 }
+                // The role may have changed while opening: switch in place if needed.
+                self.sync_capture(now);
+                self.on_capture_changed();
             }
+            Err(e) => self.session.fail(now, e),
+        }
+    }
+
+    /// The open device or its mode changed: refresh runtime info, window, audio, overlay.
+    fn on_capture_changed(&mut self) {
+        if let Some(c) = &self.session.cap {
+            let mut picker = modes::dedupe(c.native_modes().to_vec());
+            modes::sort_for_picker(&mut picker);
+            let key = c.mode().key();
+            self.rt.current_mode = picker.iter().position(|m| m.key() == key);
+            self.rt.modes = picker;
+            let id = c.device().id.clone();
+            self.rt.current_device = self.rt.devices.iter().position(|d| d.id == id);
+        }
+        if self.viewer.is_some() {
             let v = self.viewer.as_ref().unwrap();
-            let (opened, need_audio) = (v.session.cap.is_some(), v.audio.is_none());
+            let need_audio = v.audio.is_none() && self.session.is_open();
             let relayout = matches!(v.mode, WindowMode::Native(..)) || (v.fullscreen && self.cfg.lossless.mode != LsMode::Off);
-            if opened {
-                if need_audio {
-                    self.start_audio();
-                }
-                if relayout {
-                    self.apply_window_mode(true);
-                }
+            if need_audio {
+                self.start_audio();
             }
-            self.sections_dirty = true;
+            if relayout {
+                self.apply_window_mode(true);
+            }
             self.push_overlay();
         }
-        true
+        self.sections_dirty = true;
+    }
+
+    /// Settings changed device or mode. Same device: in-place switch. Other device: reopen
+    /// (user initiated, so one camera notification is expected).
+    fn restart_capture(&mut self) {
+        let other_device = self.session.cap.as_ref().is_some_and(|c| !c.device().id.eq_ignore_ascii_case(&self.cfg.device.id));
+        if other_device || !self.session.is_open() {
+            self.session.close();
+            self.session.retry_at = None;
+            self.session.backoff_ms = 1000;
+        }
+        self.sync_capture(clock::now_ns());
+        self.push_overlay();
     }
 
     // ---------------- watcher ----------------
@@ -883,60 +1000,30 @@ impl App {
         }
         if !self.cfg.auto.enabled || self.launcher.paused {
             self.update_tray_tooltip();
+            self.sync_capture(clock::now_ns()); // nothing watches: close the device
             return;
         }
-        let s = self.begin_session(Purpose::Watch, Arc::new(|| {}), false);
         self.launcher.set_viewer_open(false);
-        self.watcher = Some(Watcher { session: s, last_poll: 0, last_stall_restart: clock::now_ns() });
+        self.watcher = Some(Watcher { last_poll: 0 });
+        self.sync_capture(clock::now_ns());
         self.update_tray_tooltip();
     }
 
-    fn restart_watch(&mut self, refresh: bool) {
-        let Some(w) = self.watcher.as_mut() else { return };
-        if w.session.pending.is_some() {
-            w.session.reopen = true;
-            return;
-        }
-        w.session.stop();
-        let s = self.begin_session(Purpose::Watch, Arc::new(|| {}), refresh);
-        if let Some(w) = self.watcher.as_mut() {
-            w.session = s;
-        }
-    }
-
     fn stop_watcher(&mut self) {
-        if let Some(mut w) = self.watcher.take() {
-            w.session.stop();
+        if self.watcher.take().is_some() {
+            self.sync_capture(clock::now_ns());
         }
     }
 
     fn tick_watcher(&mut self, now: u64) {
-        self.poll_open(Purpose::Watch, now);
         let Some(w) = self.watcher.as_mut() else { return };
-        for e in w.session.sink.take_events() {
-            if let CaptureEvent::DeviceLost(m) = e {
-                zlog!("watcher: {m}");
-                w.session.stop();
-                w.session.error = m;
-                w.session.retry_at = Some(now + 2_000_000_000);
-            }
-        }
-        if w.session.cap.is_none() && w.session.pending.is_none() && w.session.retry_at.is_some_and(|t| now >= t) {
-            self.restart_watch(true);
-            return;
-        }
-        if now.saturating_sub(w.last_poll) < 250_000_000 || w.session.cap.is_none() {
+        if now.saturating_sub(w.last_poll) < 250_000_000 || !self.session.is_open() {
             return;
         }
         w.last_poll = now;
-        let (state, reason) = w.session.sink.signal.lock().map(|d| d.state(now)).unwrap_or((SignalState::Unknown, None));
-        // This card streams nothing without HDMI signal. In case a stalled stream does not
-        // resume by itself when the console comes back, reopen it every 10 s while stalled.
-        if reason == Some(LossReason::Stall) && now.saturating_sub(w.last_stall_restart) > 10_000_000_000 {
-            w.last_stall_restart = now;
-            self.restart_watch(false);
-            return;
-        }
+        // "No signal" (stall, uniform or a learned no-signal screen) is never a reason to
+        // reopen the device: the open stream simply resumes delivering when HDMI comes back.
+        let state = self.session.sink.signal.lock().map(|d| d.state(now).0).unwrap_or(SignalState::Unknown);
         if self.suppress_auto_open && state == SignalState::Lost {
             self.suppress_auto_open = false;
         }
@@ -968,7 +1055,6 @@ impl App {
             window::focus(v.hwnd);
             return;
         }
-        self.stop_watcher();
         let hwnd = match window::create() {
             Ok(h) => h,
             Err(e) => {
@@ -978,7 +1064,7 @@ impl App {
         };
         let (cmd_tx, cmd_rx) = channel::<RenderCmd>();
         let (ev_tx, ev_rx) = channel::<RenderEvent>();
-        let render_wake = Arc::new(Event::new_auto());
+        let render_wake = self.render_wake.clone();
         let mouse = Arc::new(MouseShared::default());
         let cursor_hidden = Arc::new(AtomicBool::new(false));
         {
@@ -1018,12 +1104,9 @@ impl App {
             refresh_hz: window::refresh_hz(hwnd),
             ..Default::default()
         };
-        let wake = render_wake.clone();
-        let session = self.begin_session(Purpose::Viewer, Arc::new(move || wake.set()), false);
-        let v = Viewer {
+        self.viewer = Some(Viewer {
             hwnd,
             render: RenderHandle { tx: cmd_tx, wake: render_wake.clone(), rx: ev_rx, join: None },
-            session,
             audio: None,
             audio_status: String::new(),
             fullscreen,
@@ -1035,14 +1118,16 @@ impl App {
             last_ls: clock::now_ns(),
             last_soak: clock::now_ns(),
             started: clock::now_ns(),
-            last_stall_restart: clock::now_ns(),
             settings_open: false,
-        };
-        self.viewer = Some(v);
-        // Lossless Scaling native-size mode needs the capture size: re-applied when the open completes.
+            test_mode_switch: std::env::var("ZERO_TEST_MODE_SWITCH").ok().map(|k| (clock::now_ns() + 8_000_000_000, k)),
+        });
+        // Watcher -> viewer: the open device is switched to the viewer's mode in place.
+        self.watcher = None;
+        self.sync_capture(clock::now_ns());
         self.apply_window_mode(false);
         let params = self.render_params();
         self.rebuild_sections(true);
+        let sink = self.session.sink.clone();
         let v = self.viewer.as_mut().unwrap();
         let init = RenderInit {
             hwnd: hwnd.0 as isize,
@@ -1056,25 +1141,34 @@ impl App {
             overlay,
             sections: self.sections.clone(),
             autohide_ms: self.cfg.ui.autohide_ms,
+            verbose: self.opts.soak_secs.is_some(),
         };
         v.render.join = Some(std::thread::Builder::new().name("zero-render".into()).spawn(move || render_main(init)).expect("spawn render thread"));
-        v.render.send(RenderCmd::Sink(Some(v.session.sink.clone())));
+        v.render.send(RenderCmd::Sink(Some(sink)));
         window::focus(hwnd);
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         }
         self.launcher.set_viewer_open(true);
+        if self.session.is_open() {
+            self.on_capture_changed();
+        }
         self.push_overlay();
         self.update_tray_tooltip();
         zlog!("viewer: opened ({})", if auto { "auto" } else { "manual" });
+        // Test hook: run "Learn no-signal screen" without the UI (used by automated checks).
+        if std::env::var_os("ZERO_TEST_LEARN").is_some() {
+            self.learn_no_signal();
+        }
     }
 
     fn close_viewer(&mut self, by_user: bool) {
         let Some(mut v) = self.viewer.take() else { return };
+        self.learn = None;
         if let Some(r) = window::windowed_rect(v.hwnd) {
             self.save_rect(r);
         }
-        let signal_present = v.session.sink.signal.lock().map(|d| d.state(clock::now_ns()).0 == SignalState::Present).unwrap_or(false);
+        let signal_present = self.session.sink.signal.lock().map(|d| d.state(clock::now_ns()).0 == SignalState::Present).unwrap_or(false);
         v.render.send(RenderCmd::Shutdown);
         if let Some(j) = v.render.join.take() {
             // Pump messages while waiting: DXGI may send messages to the window during teardown.
@@ -1090,7 +1184,6 @@ impl App {
             let _ = j.join();
         }
         window::set_link(None);
-        v.session.stop();
         if let Some(mut a) = v.audio.take() {
             a.stop();
         }
@@ -1106,9 +1199,12 @@ impl App {
         }
         let _ = self.cfg.save();
         zlog!("viewer: closed{}", if by_user { " by user" } else { "" });
+        // Viewer -> watcher switches the device to the watch mode in place; without a
+        // watcher (quit, auto-launch off, paused) the device is closed.
         if !self.quit {
             self.start_watcher();
         }
+        self.sync_capture(clock::now_ns());
         self.update_tray_tooltip();
     }
 
@@ -1135,7 +1231,7 @@ impl App {
             self.save_rect(r);
         }
         let v = self.viewer.as_ref().unwrap();
-        let native_size = v.session.cap.as_ref().map(|c| (c.info().width, c.info().height)).or_else(|| v.session.mode.as_ref().map(|m| (m.width, m.height)));
+        let native_size = self.session.cap.as_ref().map(|c| (c.info().width, c.info().height));
         let mode = match (v.fullscreen, ls_native, native_size) {
             (true, true, Some((w, h))) => WindowMode::Native(w, h),
             (true, _, _) => WindowMode::Fullscreen,
@@ -1157,6 +1253,7 @@ impl App {
     }
 
     fn start_audio(&mut self) {
+        let name = self.session.device_name().unwrap_or_else(|| self.cfg.device.name.clone());
         let Some(v) = self.viewer.as_mut() else { return };
         if let Some(mut a) = v.audio.take() {
             a.stop();
@@ -1165,7 +1262,6 @@ impl App {
             v.audio_status = "off".into();
             return;
         }
-        let name = v.session.device.as_ref().map(|d| d.name.clone()).unwrap_or_default();
         match AudioBridge::start(&self.cfg.audio, &name) {
             Ok(a) => {
                 a.set_volume(self.cfg.audio.volume);
@@ -1183,26 +1279,10 @@ impl App {
         }
     }
 
-    fn restart_capture(&mut self, refresh: bool) {
-        let Some(v) = self.viewer.as_mut() else { return };
-        if v.session.pending.is_some() {
-            v.session.reopen = true;
-            return;
-        }
-        v.session.stop();
-        let wake = v.render.wake.clone();
-        let s = self.begin_session(Purpose::Viewer, Arc::new(move || wake.set()), refresh);
-        let v = self.viewer.as_mut().unwrap();
-        v.session = s;
-        v.render.send(RenderCmd::Sink(Some(v.session.sink.clone())));
-        self.push_overlay();
-    }
-
     fn mode_label(&self) -> String {
-        let Some(v) = &self.viewer else { return String::new() };
-        match (&v.session.device, &v.session.mode) {
-            (Some(d), Some(m)) => format!("{} · {}", d.name, m.label()),
-            (Some(d), None) => d.name.clone(),
+        match (self.session.device_name(), self.session.mode()) {
+            (Some(d), Some(m)) => format!("{d} · {}", m.label()),
+            _ if !self.cfg.device.name.is_empty() => self.cfg.device.name.clone(),
             _ => "No capture device".into(),
         }
     }
@@ -1210,9 +1290,9 @@ impl App {
     fn stats_lines(&self) -> Vec<String> {
         let Some(v) = &self.viewer else { return vec![] };
         let mut l = Vec::new();
-        match (&v.session.cap, &v.session.mode) {
-            (Some(c), Some(m)) => {
-                let i = c.info();
+        match &self.session.cap {
+            Some(c) => {
+                let (i, m) = (c.info(), c.mode());
                 l.push(format!(
                     "Capture: {} -> {:?} {}x{}{}",
                     m.label(),
@@ -1227,7 +1307,8 @@ impl App {
                     c.timestamp_source().name()
                 ));
             }
-            _ => l.push(format!("Capture: {}", if v.session.error.is_empty() { "not open" } else { &v.session.error })),
+            None if self.session.fake.is_some() => l.push("Capture: synthetic 1920x1080 YUY2 60 fps (ZERO_FAKE_SOURCE)".into()),
+            None => l.push(format!("Capture: {}", if self.session.error.is_empty() { "not open" } else { &self.session.error })),
         }
         l.push(match &v.audio {
             Some(a) => format!("Audio: {}", a.latency_info()),
@@ -1411,7 +1492,8 @@ impl App {
                 self.rt.audio_inputs = AudioBridge::list_inputs();
                 self.rt.audio_outputs = AudioBridge::list_outputs();
                 self.rt.devices = Capture::list_devices();
-                self.rt.current_device = self.viewer.as_ref().and_then(|v| v.session.device.as_ref()).and_then(|d| self.rt.devices.iter().position(|x| x.id == d.id));
+                let id = self.session.cap.as_ref().map(|c| c.device().id.clone());
+                self.rt.current_device = id.and_then(|id| self.rt.devices.iter().position(|x| x.id == id));
                 self.sections_dirty = true;
             }
         }
@@ -1431,7 +1513,15 @@ impl App {
             return;
         }
         if fx.restart_capture {
-            self.restart_capture(false);
+            self.restart_capture();
+        }
+        if fx.update_auto_launch && self.viewer.is_none() {
+            // Auto-launch toggled while only the agent runs: start/stop watching (opens/closes the device).
+            if self.cfg.auto.enabled && !self.launcher.paused {
+                self.start_watcher();
+            } else {
+                self.stop_watcher();
+            }
         }
         if fx.restart_audio {
             self.start_audio();
@@ -1507,22 +1597,60 @@ impl App {
     }
 
     fn learn_no_signal(&mut self) {
-        let Some(v) = &self.viewer else { return };
-        let mut d = v.session.sink.signal.lock().unwrap();
-        match d.last_probe() {
-            Some(p) => {
-                let hex = d.learn_no_signal(p.fingerprint);
-                drop(d);
-                if !self.cfg.auto.no_signal_fingerprints.contains(&hex) {
-                    self.cfg.auto.no_signal_fingerprints.push(hex.clone());
-                    let _ = self.cfg.save();
+        if self.viewer.is_none() || self.learn.is_some() {
+            return;
+        }
+        self.learn = Some(LearnJob { phase: LearnPhase::Viewer, until: clock::now_ns() + 2_500_000_000, prints: Vec::new() });
+        self.toast("Learning the \"no signal\" screen (about 6 s)...");
+    }
+
+    /// Drive the learn job: sample probes (4 Hz) in the viewer mode, then in the watch mode,
+    /// then store every fingerprint seen and return to the normal mode.
+    fn tick_learn(&mut self, now: u64) {
+        if self.viewer.is_none() {
+            self.learn = None;
+        }
+        let Some(job) = self.learn.as_mut() else { return };
+        if self.session.pending.is_some() || !self.session.is_open() {
+            job.until = now + 2_500_000_000; // count from when the stream is actually open
+            return;
+        }
+        if let Ok(mut d) = self.session.sink.signal.lock() {
+            if let Some(p) = d.last_probe() {
+                if p.stddev >= d.uniform_stddev && !job.prints.contains(&p.fingerprint) {
+                    job.prints.push(p.fingerprint);
+                    d.learn_no_signal(p.fingerprint);
                 }
-                zlog!("signal: learned no-signal fingerprint {hex}");
-                self.toast("Learned this screen as \"no signal\"");
             }
-            None => {
-                drop(d);
-                self.toast("No frame to learn yet");
+        }
+        if now < job.until {
+            return;
+        }
+        match job.phase {
+            LearnPhase::Viewer => {
+                job.phase = LearnPhase::Watch;
+                job.until = now + 2_500_000_000;
+                self.sync_capture(now); // in-place switch to the watcher's mode
+            }
+            LearnPhase::Watch => {
+                let prints = std::mem::take(&mut job.prints);
+                self.learn = None;
+                let mut added = 0;
+                for fp in &prints {
+                    let hex = format!("{fp:016x}");
+                    if !self.cfg.auto.no_signal_fingerprints.contains(&hex) {
+                        self.cfg.auto.no_signal_fingerprints.push(hex);
+                        added += 1;
+                    }
+                }
+                let _ = self.cfg.save();
+                zlog!("signal: learned {} no-signal fingerprint(s) ({added} new): {:x?}", prints.len(), prints);
+                self.sync_capture(now); // in-place switch back, detector reset with the new fingerprints
+                self.toast(&if prints.is_empty() {
+                    "Nothing to learn: the picture is already recognised as no signal".to_string()
+                } else {
+                    format!("Learned the \"no signal\" screen ({} pattern{})", prints.len(), if prints.len() == 1 { "" } else { "s" })
+                });
             }
         }
     }
@@ -1531,53 +1659,54 @@ impl App {
 
     fn tick(&mut self) {
         let now = clock::now_ns();
+        self.tick_session(now);
+        self.tick_learn(now);
         self.tick_watcher(now);
         self.tick_viewer(now);
         self.rebuild_sections(false);
     }
 
-    fn tick_viewer(&mut self, now: u64) {
-        if self.viewer.is_none() {
-            return;
-        }
-        self.poll_open(Purpose::Viewer, now);
-        let Some(v) = self.viewer.as_mut() else { return };
-        // Capture events (device lost / in use).
+    /// Finished opens, device loss, and backoff reopen. Only a real failure (device lost,
+    /// unplugged, in use, open failed) reopens the device; "no signal" never does.
+    fn tick_session(&mut self, now: u64) {
+        self.poll_open(now);
         let mut lost = None;
-        for e in v.session.sink.take_events() {
+        for e in self.session.sink.take_events() {
             match e {
                 CaptureEvent::DeviceLost(m) => lost = Some(m),
                 CaptureEvent::Error(m) => zlog!("capture: {m}"),
             }
         }
         if let Some(m) = lost {
-            v.session.stop();
-            v.session.error = m.clone();
-            v.session.retry_at = Some(now + 1_000_000_000);
+            self.session.fail(now, m.clone());
             self.toast(&m);
+            self.push_overlay();
         }
-        let v = self.viewer.as_mut().unwrap();
-        // Reconnect with ~1 s backoff (device unplugged, in use, ...).
-        if v.session.cap.is_none() && v.session.pending.is_none() && v.session.retry_at.is_some_and(|t| now >= t) {
-            self.restart_capture(true);
+        if !self.session.is_open() && self.session.pending.is_none() && self.session.retry_at.is_some_and(|t| now >= t) {
+            self.sync_capture(now);
         }
-        let v = self.viewer.as_mut().unwrap();
+    }
+
+    fn tick_viewer(&mut self, now: u64) {
+        let Some(v) = self.viewer.as_mut() else { return };
         if now.saturating_sub(v.last_poll) < 100_000_000 {
             return;
         }
         v.last_poll = now;
-        let (state, reason) = v.session.sink.signal.lock().map(|d| d.state(now)).unwrap_or((SignalState::Unknown, None));
-        // A stream that stopped delivering is reopened every 10 s (sleep/resume, driver hiccup,
-        // or a card that does not resume by itself after HDMI comes back). Async: never blocks.
-        if v.session.cap.is_some() && reason == Some(LossReason::Stall) && now.saturating_sub(v.last_stall_restart) > 10_000_000_000 {
-            v.last_stall_restart = now;
-            zlog!("capture: stalled, reopening the stream");
-            self.restart_capture(true);
+        if v.test_mode_switch.as_ref().is_some_and(|(t, _)| now >= *t) && self.session.cap.is_some() {
+            let (_, key) = v.test_mode_switch.take().unwrap();
+            match self.rt.modes.iter().position(|m| m.key().eq_ignore_ascii_case(&key)) {
+                Some(i) => {
+                    zlog!("test: Settings mode change to {key}");
+                    self.apply_action(UiAction::Set(SettingId::Mode, Value::Index(i)));
+                }
+                None => zlog!("test: mode {key} not in the picker"),
+            }
             return;
         }
-        let v = self.viewer.as_ref().unwrap();
-        let status = if v.session.cap.is_none() {
-            if v.session.error.is_empty() { "Connecting…".to_string() } else { v.session.error.clone() }
+        let (state, reason) = self.session.sink.signal.lock().map(|d| d.state(now)).unwrap_or((SignalState::Unknown, None));
+        let status = if !self.session.is_open() {
+            if self.session.error.is_empty() { "Connecting…".to_string() } else { self.session.error.clone() }
         } else {
             match (state, reason) {
                 (SignalState::Lost, Some(LossReason::DeviceGone)) => "Reconnecting…".into(),
@@ -1585,7 +1714,7 @@ impl App {
                 _ => String::new(),
             }
         };
-        let auto_allowed = self.opts.soak_secs.is_none();
+        let auto_allowed = self.opts.soak_secs.is_none() && self.learn.is_none();
         if auto_allowed {
             if let Some(AutoEvent::CloseViewer) = self.launcher.update(now, state) {
                 zlog!("viewer: no signal for {:.1} s -> closing", self.cfg.auto.grace_secs);
@@ -1620,7 +1749,8 @@ impl App {
             if now.saturating_sub(v.last_soak) >= 10_000_000_000 {
                 v.last_soak = now;
                 let t = (now - v.started) as f64 / 1e9;
-                let line = format!("soak t={t:.0}s | {} | ws {:.1} MB | upload {}", v.session.sink.stats.summary_line(), util::working_set_bytes() as f64 / 1e6, UploadMethod::from_env().name());
+                let (o, c) = super::capture::device_counts();
+                let line = format!("soak t={t:.0}s | {} | ws {:.1} MB | upload {} | device opens {o} closes {c}", self.session.sink.stats.summary_line(), util::working_set_bytes() as f64 / 1e6, UploadMethod::from_env().name());
                 println!("{line}");
                 zlog!("{line}");
             }

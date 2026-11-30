@@ -694,6 +694,79 @@ mod tests {
         let d = dest_rect(1920, 1080, 2560, 1440, Scaling::Sharp, false);
         assert_eq!((d.filter, d.prescale), (2, 1.0));
     }
+    /// Bands of BT.709 limited-range colours: white, black, red, blue (16 px each).
+    fn band(x: u32) -> (u8, u8, u8) {
+        match x / 16 {
+            0 => (235, 128, 128),
+            1 => (16, 128, 128),
+            2 => (63, 102, 240),
+            _ => (32, 240, 118),
+        }
+    }
+    const EXPECT: [[u8; 3]; 4] = [[255, 255, 255], [0, 0, 0], [0, 0, 255], [255, 0, 0]]; // BGR
+
+    fn check(img: &[u8], w: u32, label: &str) {
+        for (i, exp) in EXPECT.iter().enumerate() {
+            let x = i as u32 * 16 + 8;
+            let p = &img[((4 * w + x) * 4) as usize..][..3];
+            for c in 0..3 {
+                assert!((p[c] as i32 - exp[c] as i32).abs() <= 4, "{label}: band {i} got {p:?} want {exp:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_yuv_to_rgb() {
+        let _com = super::super::util::ComGuard::init_mta();
+        let Ok(mut r) = Renderer::new(None) else {
+            eprintln!("no hardware D3D11 device: skipping");
+            return;
+        };
+        let (w, h) = (64u32, 8u32);
+        // YUY2: Y0 U Y1 V, chroma from the even pixel.
+        let mut yuy2 = Vec::new();
+        for _y in 0..h {
+            for x in (0..w).step_by(2) {
+                let (y0, u, v) = band(x);
+                let (y1, _, _) = band(x + 1);
+                yuy2.extend_from_slice(&[y0, u, y1, v]);
+            }
+        }
+        let info = FrameInfo { format: PixelFormat::Yuy2, width: w, height: h, alloc_height: h, stride: 0 };
+        let f = Frame::synthetic(info, &yuy2).unwrap();
+        r.upload(&f).unwrap();
+        let (sw, sh, img) = r.snapshot_bgra(ColorRange::Limited).unwrap();
+        assert_eq!((sw, sh), (w, h));
+        check(&img, w, "YUY2");
+        // NV12: Y plane then interleaved UV at half resolution.
+        let mut nv12: Vec<u8> = (0..h).flat_map(|_| (0..w).map(|x| band(x).0)).collect();
+        for _y in 0..h / 2 {
+            for x in (0..w).step_by(2) {
+                let (_, u, v) = band(x);
+                nv12.extend_from_slice(&[u, v]);
+            }
+        }
+        let info = FrameInfo { format: PixelFormat::Nv12, width: w, height: h, alloc_height: h, stride: 0 };
+        let f = Frame::synthetic(info, &nv12).unwrap();
+        r.upload(&f).unwrap();
+        let (_, _, img) = r.snapshot_bgra(ColorRange::Limited).unwrap();
+        check(&img, w, "NV12");
+        // Full range: limited white (235) must stay 235.
+        let (_, _, img) = r.snapshot_bgra(ColorRange::Full).unwrap();
+        assert!((img[((4 * w + 8) * 4) as usize] as i32 - 235).abs() <= 2);
+        // Same frame through the UpdateSubresource path.
+        r.method = UploadMethod::UpdateSubresource;
+        let f = Frame::synthetic(FrameInfo { format: PixelFormat::Yuy2, width: w, height: h, alloc_height: h, stride: 0 }, &yuy2).unwrap();
+        r.upload(&f).unwrap();
+        let (_, _, img) = r.snapshot_bgra(ColorRange::Limited).unwrap();
+        check(&img, w, "YUY2 UpdateSubresource");
+        // PNG encode round trip.
+        let path = std::env::temp_dir().join(format!("zero_test_{}.png", std::process::id()));
+        super::super::screenshot::save_png(&super::super::screenshot::Image { width: w, height: h, bgra: img }, &path).unwrap();
+        assert!(std::fs::metadata(&path).map(|m| m.len() > 50).unwrap_or(false));
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn pillarbox_4_3() {
         let d = dest_rect(1600, 1200, 2560, 1440, Scaling::Linear, false);
