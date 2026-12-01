@@ -1,0 +1,106 @@
+# LATENCY.md
+
+What was tried and what it measured. Test rig: Windows 11 (build 26300), i5-11400, RTX 3060 Ti,
+2560×1440 @ 165 Hz monitor, UGREEN 15389 (CM629) USB 3 capture card, Xbox Series console. All numbers
+come from release builds unless noted.
+
+## What the numbers mean
+
+* **Pipeline**: from the capture callback receiving a frame to `Present()` returning. This is Zero's own
+  software time: upload, shader, optional UI and present call.
+* **OS capture**: from the driver's timestamp on the frame (taken at the *start* of the frame) to
+  Zero's callback. It includes the USB transfer of the whole frame and the Windows capture stack
+  (Frame Server). The card provides no `DeviceReferenceSystemTime`, so the time spent inside the card itself
+  cannot be seen from software.
+* **Glass-to-glass**: from the console's pixel leaving the HDMI port to light on your monitor. This needs a
+  camera; see the end of this file.
+
+## Capture mode comparison (measured, `Zero --bench 10 --mode KEY`)
+
+| Mode | fps | Frame jitter (sd) | OS capture | Lock + copy | CPU (1 core) |
+|---|---|---|---|---|---|
+| **YUY2 1920×1080 @ 60** (default) | 60.01 | **0.36 ms** | 16.6 ms | 0.43 ms | 4.5 % |
+| NV12 1920×1080 @ 60 | 60.02 | 0.73 ms | 16.7 ms | 0.23 ms | 3.4 % |
+| MJPEG 1920×1080 @ 60 | 60.01 | 0.96 ms | 17.6 ms | 0.34 ms | **49 %** |
+| YUY2 2560×1440 @ 30 | 30.01 | 0.30 ms | 33.1 ms | 0.78 ms | 4.4 % |
+
+Conclusions:
+* **OS capture ≈ one frame period in every mode.** The card streams each frame over USB at the frame
+  rate, so the frame is complete one frame interval after it starts. NV12 (fewer bytes) is **not**
+  faster: the card paces the transfer, not the USB bandwidth.
+* **YUY2 has the lowest and steadiest timing** and stays the default. NV12 saves 0.2 ms of copying but has
+  twice the jitter. MJPEG costs about 1 ms more and half a CPU core (decoder). 1440p30 doubles the latency
+  (33 ms frames).
+* Conditions: release build on the card's 60 fps output; an earlier debug run with a live Xbox picture gave
+  matching per-mode figures.
+
+## Zero's own pipeline
+
+| Measurement | Result |
+|---|---|
+| Arrival → `Present()` returned, 60 s soak, 480×270 window (DWM composed) | **1.1–1.8 ms avg**, p99 ≤ 3.6 ms |
+| Same, fullscreen 2560×1440 (synthetic 60 fps source) | ~1.4 ms avg, PresentMode = **independent flip** |
+| Upload (Map `WRITE_DISCARD` + memcpy of 4 MB YUY2) | 0.6 ms CPU |
+| `UpdateSubresource` instead of Map (tried) | same CPU, `Present()` 0.8–1.0 ms vs 0.7 ms → **rejected** |
+| Frames in / out | 60.0 / 60.0, 2 drops at start-up only |
+| Frame queues | none: single-slot mailbox, 1 `ReadSample` in flight, swap chain max latency 1 |
+| Present mode default | flip-discard, 2 buffers, `Present(0, ALLOW_TEARING)` the moment a frame arrives |
+| UI cost while playing (bar hidden) | **0** (Direct2D is not touched) |
+| UI cost with the bar visible / settings open | 0.2–0.7 ms / ~1.0 ms CPU, only while the mouse moves |
+| VSync mode | works (60/60); adds up to one 165 Hz refresh (≤ 6 ms) of waiting, not visible in "pipeline" |
+
+### Hot-path change log (before → after)
+
+| Change | Before | After |
+|---|---|---|
+| Signal probe (dense 160×90 luma hash, needed to recognise the card's "No Signal" screen) moved from *before* publishing the frame to *after* waking the renderer | +58 µs median (125 µs max) on every 15th frame | **0 µs** on the published frame |
+| Device churn on watcher↔viewer switch (was: close + reopen, Windows camera toast each time) | 2 opens per cycle | **1 open per session**, in-place media-type switch (0.3–0.8 s) |
+
+## Background agent (auto open/close)
+
+| Measurement | Result |
+|---|---|
+| Watcher CPU (card open at NV12 720×480 @ 10 fps) | 0.42 % of one core, 16.5 MB RAM |
+| Console off, 25 min, card showing its "No Signal" screen | **0 false opens** |
+| Console on, static dashboard → viewer opened | 12.6 s (a boot animation triggers it within ~1–2 s) |
+| Watch mode → viewer mode switch (no device reopen) | 0.32 s |
+| Closing after the console turns off | grace period (default 3 s) after the exact "No Signal" screen or a stall |
+
+## Audio
+
+| Measurement | Result |
+|---|---|
+| Periods available (card and all outputs on this PC) | 480 frames = 10 ms only (drivers offer nothing smaller) |
+| Path | capture 10 ms + ring 5.5 ms (1 ms safety margin) + render 10 ms ≈ **25 ms** of buffering |
+| 135 s soak | 0 underruns, 0 overruns, 0 ppm drift (48000.7 Hz in and out) |
+| A/V | Audio arrives roughly with the video. Use **Settings → Audio delay** (0–200 ms) to fine-tune against the stopwatch below |
+
+## 30-minute soak (live Xbox, release)
+
+_Filled in below after the run._
+
+## Glass-to-glass (your camera)
+
+Software cannot see the card's internal delay or the monitor's own delay. The estimate from the numbers
+above is roughly **20–40 ms** from console to light (card 0–1 frame + 16.6 ms transfer + ~1.5 ms Zero +
+~3 ms average scan-out at 165 Hz + panel response). Published measurements of MS2130-class cards are
+49–66 ms, but those were taken in a browser, which adds its own frames. To get the real number:
+
+1. **Stopwatch overlay (F9).** Zero draws a millisecond clock plus two rows of 10 cells (10 ms and 100 ms steps)
+   in its own frame, so every frame of a 240 fps slow-motion video shows exactly what Zero presented when.
+2. **Reference display.** The card has no HDMI passthrough, so put an HDMI splitter in front of it and feed a TV
+   or monitor with game mode on. Play something with a running timer on the Xbox (an online stopwatch page in
+   Microsoft Edge on Xbox works) and film both screens side by side in slow motion. Latency = the reference
+   screen's time minus Zero's time, averaged over 10 frames. Subtract the TV's own known input lag if you have it.
+3. **Without a splitter:** film the controller and Zero together at 240 fps and press a button on a menu that
+   reacts instantly. That gives button-to-light for the whole chain; repeat with the console plugged straight into
+   a TV to get the difference Zero and the card add.
+4. **Loopback (most precise, needs one HDMI cable):** connect the PC's HDMI output to the card instead of the
+   Xbox. Zero can then show a pattern on that output and time how long it takes to come back through the card.
+   This is not automated yet; see the README next steps.
+
+## Lossless Scaling
+
+Not measured yet. Frame generation has to wait for the next real frame before it can interpolate, so it adds
+latency by design (community measurements: +5 to +15 ms at a 60 fps base; adaptive mode about 4 ms more than
+fixed). Measure it with method 2 or 3 above, with LS off versus on. Zero's default keeps LS off.

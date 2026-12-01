@@ -473,6 +473,13 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
                 (st.info, st.seq, st.seq == 1 || st.seq % st.probe_every == 0)
             };
             let device_age_ns = sh.device_age(sample);
+            // Publish first, so the renderer never waits on the signal probe.
+            let replaced = sh.sink.mailbox.put(Frame { sample: sample.clone(), arrival_ns: now, device_age_ns, info, seq });
+            sh.sink.stats.on_arrival(now, replaced);
+            (sh.sink.wake)();
+            // Signal probe (~60 us on a cold 1080p buffer, ~4x per second) runs after the frame is
+            // already in the renderer's hands. Read-only lock of the same sample: the callback keeps
+            // its own reference, so the buffer cannot be recycled while we read it.
             if probe {
                 let p = unsafe { lock_sample(sample, &info) }.ok().and_then(|l| probe_frame(&l, &info));
                 if let Ok(mut d) = sh.sink.signal.try_lock() {
@@ -484,9 +491,6 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
             } else if let Ok(mut d) = sh.sink.signal.try_lock() {
                 d.on_frame(now);
             }
-            let replaced = sh.sink.mailbox.put(Frame { sample: sample.clone(), arrival_ns: now, device_age_ns, info, seq });
-            sh.sink.stats.on_arrival(now, replaced);
-            (sh.sink.wake)();
             if seq == 1 {
                 sh.first.set();
             }

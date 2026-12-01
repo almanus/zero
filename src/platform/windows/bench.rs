@@ -229,7 +229,8 @@ pub fn run_screenshot(opts: &Options, path: &str) -> i32 {
         }
     };
     crate::zlog!("screenshot: {} {}, waiting for a frame with signal (max 15 s)...", dev.name, mode.key());
-    let deadline = clock::now_ns() + 15_000_000_000;
+    let start_ns = clock::now_ns();
+    let deadline = start_ns + 15_000_000_000;
     let mut last_state = (SignalState::Unknown, None);
     let mut last_probe = None;
     let save = |renderer: &mut Renderer, f: &Frame| -> Result<String, String> {
@@ -249,7 +250,12 @@ pub fn run_screenshot(opts: &Options, path: &str) -> i32 {
         let (state, probe) = sink.signal.lock().map(|d| (d.state(clock::now_ns()), d.last_probe())).unwrap_or(((SignalState::Unknown, None), None));
         last_state = state;
         last_probe = probe;
-        if state.0 != SignalState::Present {
+        // A real picture is enough for a screenshot: Present (moving), or a static picture that
+        // is not uniform and not the card's known "no signal" screen (Unknown + content),
+        // once the start-up frames have settled.
+        let settled = clock::now_ns() > start_ns + 2_000_000_000;
+        let real_static = state.0 == SignalState::Unknown && settled && probe.is_some_and(|p| p.stddev >= 3.0);
+        if state.0 != SignalState::Present && !real_static {
             continue;
         }
         let Some(f) = sink.mailbox.take() else { continue };
