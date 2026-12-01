@@ -75,9 +75,22 @@ Conclusions:
 | 135 s soak | 0 underruns, 0 overruns, 0 ppm drift (48000.7 Hz in and out) |
 | A/V | Audio arrives roughly with the video. Use **Settings → Audio delay** (0–200 ms) to fine-tune against the stopwatch below |
 
-## 30-minute soak (live Xbox, release)
+## 30-minute soak (live Xbox, release, 1800 s, 179 samples of 10 s)
 
-_Filled in below after the run._
+| Metric | First 5 min | Last 5 min | Whole run |
+|---|---|---|---|
+| fps in / out | 60.00 / 60.00 | 59.98 / 59.94 | min 59.2 / 58.3 (one window) |
+| Pipeline avg (arrival → Present) | 1.38 ms | 1.16 ms | 0.77–1.96 ms |
+| Pipeline p99 | 3.25 ms | 1.93 ms | 3 windows with a single slow frame (6.2, 16.3, 6.7 ms) |
+| OS capture | 16.48 ms | 16.41 ms | 16.34–16.73 ms |
+| Upload | 0.43 ms | 0.41 ms | 0.36–0.75 ms |
+| Arrival jitter (sd) | 0.23 ms | 0.27 ms | ≤ 0.27 ms except the same 2 windows |
+| Working set | 67 MB | 77 MB | one step +10 MB at ~5 min (UI resources, during use), then flat 77.1 MB for 20 min |
+| Dropped / late frames | | | 12 / 6 of ~108,000 (0.011 %) |
+| Presentation | | | hardware overlay (MPO) 89 % of windows, DWM-composed 11 % (when other windows overlapped) |
+
+No latency drift (pipeline went *down* slightly), no memory growth after warm-up, no capture
+hiccups beyond a handful of single frames. The user played during part of the run.
 
 ## Glass-to-glass (your camera)
 
