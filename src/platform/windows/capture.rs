@@ -474,9 +474,10 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
             };
             let device_age_ns = sh.device_age(sample);
             // Publish first, so the renderer never waits on the signal probe.
-            let replaced = sh.sink.mailbox.put(Frame { sample: sample.clone(), arrival_ns: now, device_age_ns, info, seq });
-            sh.sink.stats.on_arrival(now, replaced);
+            let old = sh.sink.mailbox.put_returning(Frame { sample: sample.clone(), arrival_ns: now, device_age_ns, info, seq });
+            sh.sink.stats.on_arrival(now, old.is_some());
             (sh.sink.wake)();
+            drop(old); // release the replaced frame only after the renderer is awake
             // Signal probe (~60 us on a cold 1080p buffer, ~4x per second) runs after the frame is
             // already in the renderer's hands. Read-only lock of the same sample: the callback keeps
             // its own reference, so the buffer cannot be recycled while we read it.

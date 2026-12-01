@@ -15,7 +15,7 @@
 //!   unknown no-signal screen can never open the viewer.
 //! * **Lost** (may close the viewer after the grace period): no frames for `stall_ns`, device
 //!   gone, the picture is exactly a known no-signal screen (dense exact hash: built in for this
-//!   card, or learned in Settings), or it has been uniform for `uniform_lost_ns` (30 s, so a
+//!   card, or learned in Settings), or it has been uniform for `uniform_lost_ns` (180 s, so a
 //!   fade-to-black or a black loading screen never closes the viewer).
 //! * **Unknown** otherwise (e.g. a paused game: static but real): neither opens nor closes.
 
@@ -165,7 +165,7 @@ impl SignalDetector {
             alive_window_ns: 4_000_000_000,
             min_changes: 2,
             settle_ns: 1_500_000_000,
-            uniform_lost_ns: 30_000_000_000,
+            uniform_lost_ns: 180_000_000_000,
             known: k,
             last_frame_ns: 0,
             last_probe: None,
@@ -425,8 +425,10 @@ mod tests {
         let p = probe_packed422(&buf, 640 * 2, 640, 360, 0);
         d.on_probe(S, p);
         assert_eq!(d.state(S).0, SignalState::Unknown); // fade to black: no decision
-        d.on_probe(32 * S, p);
-        assert_eq!(d.state(32 * S), (SignalState::Lost, Some(LossReason::Uniform)));
-        assert_eq!(d.state(34 * S).1, Some(LossReason::Stall));
+        d.on_probe(60 * S, p);
+        assert_eq!(d.state(60 * S).0, SignalState::Unknown); // long black loading screen: still no decision
+        d.on_probe(182 * S, p);
+        assert_eq!(d.state(182 * S), (SignalState::Lost, Some(LossReason::Uniform)));
+        assert_eq!(d.state(184 * S).1, Some(LossReason::Stall));
     }
 }

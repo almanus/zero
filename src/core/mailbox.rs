@@ -43,6 +43,22 @@ impl<T> Mailbox<T> {
         }
     }
 
+    /// Publish a new frame and hand back the unconsumed older frame (if any) so the caller can
+    /// release it *after* waking the consumer (dropping a capture buffer may call into the driver).
+    #[inline]
+    pub fn put_returning(&self, v: T) -> Option<T> {
+        let p = Box::into_raw(Box::new(v));
+        let old = self.slot.swap(p, Ordering::AcqRel);
+        self.published.fetch_add(1, Ordering::Relaxed);
+        if old.is_null() {
+            None
+        } else {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: `old` came from Box::into_raw and was removed from the slot atomically.
+            Some(*unsafe { Box::from_raw(old) })
+        }
+    }
+
     /// Take the newest frame, leaving the slot empty.
     #[inline]
     pub fn take(&self) -> Option<T> {

@@ -397,8 +397,14 @@ fn render_loop(gpu: &Gpu, layer: &CAMetalLayer, sink: &CaptureSink<Frame>, waker
             break;
         }
         autoreleasepool(|_| {
-            let new = sink.mailbox.take();
             let redraw = shared.redraw.swap(false, Ordering::AcqRel);
+            if !sink.mailbox.has_frame() && !redraw && !stopwatch {
+                return;
+            }
+            // Acquire the drawable FIRST (it can block until one is free), then take the newest
+            // frame, so what we draw is never older than that wait.
+            let Some(drawable) = layer.nextDrawable() else { return };
+            let new = sink.mailbox.take();
             let is_new = new.is_some();
             if let Some(frame) = new {
                 if let Some(h) = wrap_frame(gpu, frame) {
@@ -406,8 +412,6 @@ fn render_loop(gpu: &Gpu, layer: &CAMetalLayer, sink: &CaptureSink<Frame>, waker
                     ring[slot] = Some(h);
                     latest = Some(slot);
                 }
-            } else if !redraw && !stopwatch {
-                return;
             }
             let upload_done_ns = clock::now_ns();
             let cur = latest.and_then(|i| ring[i].as_ref());
@@ -421,7 +425,6 @@ fn render_loop(gpu: &Gpu, layer: &CAMetalLayer, sink: &CaptureSink<Frame>, waker
                 shared.shot_req.store(false, Ordering::Relaxed);
             }
 
-            let Some(drawable) = layer.nextDrawable() else { return };
             let target = drawable.texture();
             let (dw, dh) = (target.width() as f64, target.height() as f64);
             att.setTexture(Some(&target));

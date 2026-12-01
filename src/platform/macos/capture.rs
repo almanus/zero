@@ -366,11 +366,15 @@ impl CaptureDelegate {
         (sink.wake)();
         if let Some(pb) = keep {
             iv.last_probe_ns.set(now);
-            if let Some(p) = probe_pixel_buffer(&pb)
-                && let Ok(mut s) = sink.signal.try_lock()
-            {
-                s.on_probe(now, p);
+            if let Ok(mut s) = sink.signal.try_lock() {
+                match probe_pixel_buffer(&pb) {
+                    Some(p) => s.on_probe(now, p),
+                    // A format the probe cannot read must still count as "frames flowing".
+                    None => s.on_frame(now),
+                }
             }
+        } else if let Ok(mut s) = sink.signal.try_lock() {
+            s.on_frame(now);
         }
     }
 }

@@ -780,3 +780,15 @@ mod tests {
         assert_eq!((d.x, d.y, d.w, d.h), (320, 0, 1920, 1440));
     }
 }
+
+impl Drop for Renderer {
+    /// Unbind everything and flush before the device and swap chain are released, so DXGI's
+    /// deferred destruction cannot keep the old swap chain alive when a new one is created on
+    /// the same window (device-lost recovery, LS window-mode changes).
+    fn drop(&mut self) {
+        unsafe {
+            self.ctx.ClearState();
+            self.ctx.Flush();
+        }
+    }
+}

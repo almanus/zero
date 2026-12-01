@@ -33,24 +33,34 @@ pub fn run(opts: Options) -> i32 {
     app::run(opts)
 }
 
-/// Pick the capture device: remembered id, then remembered name, then the first device that
-/// does not look like a webcam, then the first device.
+/// Pick the capture device.
+///
+/// * A device is remembered (id or name): use only that device. If it is not connected the
+///   result is None ("not connected"). Zero never silently falls back to a webcam and
+///   overwrites the user's choice (e.g. at login before the card has enumerated).
+/// * Nothing remembered (first run): the device that looks most like a capture card. Webcams
+///   and virtual cameras are never picked automatically.
 pub fn pick_device(devs: &[DeviceInfo], cfg: &DeviceCfg) -> Option<DeviceInfo> {
-    if !cfg.id.is_empty() {
-        if let Some(d) = devs.iter().find(|d| d.id.eq_ignore_ascii_case(&cfg.id)) {
-            return Some(d.clone());
-        }
+    if !cfg.id.is_empty() || !cfg.name.is_empty() {
+        let by_id = devs.iter().find(|d| !cfg.id.is_empty() && d.id.eq_ignore_ascii_case(&cfg.id));
+        let by_name = || devs.iter().find(|d| !cfg.name.is_empty() && d.name == cfg.name);
+        return by_id.or_else(by_name).cloned();
     }
-    if !cfg.name.is_empty() {
-        if let Some(d) = devs.iter().find(|d| d.name == cfg.name) {
-            return Some(d.clone());
-        }
-    }
+    let lower = |d: &DeviceInfo| d.name.to_ascii_lowercase();
     let webcam = |n: &str| {
-        let n = n.to_ascii_lowercase();
-        ["webcam", "camera", "facetime", "integrated", "virtual", " ir "].iter().any(|w| n.contains(w))
+        ["webcam", "camera", "facetime", "integrated", "virtual", " ir ", "broadcast", "droidcam", "obs", "iriun", "epoccam", "snap"]
+            .iter()
+            .any(|w| n.contains(w))
     };
-    devs.iter().find(|d| !webcam(&d.name)).or_else(|| devs.first()).cloned()
+    let capture_like = |n: &str| {
+        ["capture", "hdmi", "ugreen", "elgato", "cam link", "avermedia", "magewell", "usb video", "ms2130", "ms2109", "game"]
+            .iter()
+            .any(|w| n.contains(w))
+    };
+    devs.iter()
+        .find(|d| capture_like(&lower(d)) && !webcam(&lower(d)))
+        .or_else(|| devs.iter().find(|d| !webcam(&lower(d))))
+        .cloned()
 }
 
 pub fn list_modes_cli() -> i32 {
@@ -85,5 +95,13 @@ mod tests {
         assert_eq!(pick_device(&devs, &DeviceCfg::default()).unwrap().id, "b");
         let cfg = DeviceCfg { id: "A".into(), ..Default::default() };
         assert_eq!(pick_device(&devs, &cfg).unwrap().id, "a");
+        // Remembered card missing: never fall back to the webcam.
+        let cfg = DeviceCfg { id: "gone".into(), name: "UGREEN 15389".into(), ..Default::default() };
+        let only_cam = vec![DeviceInfo { name: "NVIDIA Broadcast".into(), id: "c".into() }, devs[0].clone()];
+        assert!(pick_device(&only_cam, &cfg).is_none());
+        // Port changed (new id) but same name: found by name.
+        assert_eq!(pick_device(&devs, &cfg).unwrap().id, "b");
+        // First run with only webcams: nothing picked.
+        assert!(pick_device(&only_cam, &DeviceCfg::default()).is_none());
     }
 }

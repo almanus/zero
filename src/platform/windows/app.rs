@@ -350,6 +350,7 @@ fn render_main(mut c: RenderInit) {
         r.wait_ready(if c.params.present == PresentMode::Vsync { 50 } else { 20 });
         let frame = sink.as_ref().and_then(|s| s.mailbox.take());
         let mut timing = None;
+        let mut used_frame = None;
         if let Some(f) = frame {
             match r.upload(&f) {
                 Ok(dt) => {
@@ -358,7 +359,9 @@ fn render_main(mut c: RenderInit) {
                 }
                 Err(e) => log_err(&mut last_err_log, &format!("upload failed: {}", util::hr_text(&e))),
             }
-            drop(f); // release the IMFSample back to the capture pool right after the copy
+            // Released after Present: the last Release returns the sample to the capture pool,
+            // which may call into the driver; keep that off the path to the screen.
+            used_frame = Some(f);
         }
         let video_rect = match r.draw_frame(&c.params) {
             Ok(v) => v,
@@ -421,6 +424,7 @@ fn render_main(mut c: RenderInit) {
         let t_present = clock::now_ns();
         let hr = r.present(c.params.present);
         let tp = clock::now_ns();
+        drop(used_frame);
         last_present = tp;
         if c.verbose && timing.is_some() {
             v_present_ns += tp - t_present;
@@ -692,6 +696,9 @@ struct App {
     sections: Arc<Vec<Section>>,
     sections_dirty: bool,
     suppress_auto_open: bool,
+    suppress_since: u64,
+    /// Wall-clock time of the previous tick (detects resume from sleep).
+    last_wall: Option<std::time::SystemTime>,
     learn: Option<LearnJob>,
     quit: bool,
     exit_code: i32,
@@ -733,6 +740,8 @@ pub fn run(opts: Options) -> i32 {
         sections: Arc::new(Vec::new()),
         sections_dirty: true,
         suppress_auto_open: false,
+        suppress_since: 0,
+        last_wall: None,
         learn: None,
         quit: false,
         exit_code: 0,
@@ -749,8 +758,19 @@ impl App {
     fn main_loop(&mut self) -> i32 {
         if self.tray_mode {
             self.start_tray();
-            if let Err(e) = autostart::set_enabled(self.cfg.auto.start_at_login) {
-                zlog!("autostart: {e}");
+            // Only touch the Run key when it is wrong; never undo a "disabled" choice made in
+            // Task Manager's Startup apps (only the settings toggle does that).
+            let want = self.cfg.auto.start_at_login;
+            let registered = autostart::registered_command();
+            let needs = if want {
+                registered != autostart::command_line().ok() && !autostart::disabled_in_task_manager()
+            } else {
+                registered.is_some()
+            };
+            if needs {
+                if let Err(e) = autostart::set_enabled(want) {
+                    zlog!("autostart: {e}");
+                }
             }
         }
         if self.opts.background {
@@ -1045,7 +1065,8 @@ impl App {
         // "No signal" (stall, uniform or a learned no-signal screen) is never a reason to
         // reopen the device: the open stream simply resumes delivering when HDMI comes back.
         let state = self.session.sink.signal.lock().map(|d| d.state(now).0).unwrap_or(SignalState::Unknown);
-        if self.suppress_auto_open && state == SignalState::Lost {
+        // The suppression ends when the console goes off (Lost) or after 15 minutes.
+        if self.suppress_auto_open && (state == SignalState::Lost || now.saturating_sub(self.suppress_since) > 15 * 60 * 1_000_000_000) {
             self.suppress_auto_open = false;
         }
         if let Some(AutoEvent::OpenViewer) = self.launcher.update(now, state) {
@@ -1192,7 +1213,9 @@ impl App {
         if let Some(r) = window::windowed_rect(v.hwnd) {
             self.save_rect(r);
         }
-        let signal_present = self.session.sink.signal.lock().map(|d| d.state(clock::now_ns()).0 == SignalState::Present).unwrap_or(false);
+        // Respect a manual close unless the console is clearly off (Lost): a static menu or a
+        // paused game (Unknown) must not be reopened the moment something moves.
+        let signal_lost = self.session.sink.signal.lock().map(|d| d.state(clock::now_ns()).0 == SignalState::Lost).unwrap_or(true);
         v.render.send(RenderCmd::Shutdown);
         if let Some(j) = v.render.join.take() {
             // Pump messages while waiting: DXGI may send messages to the window during teardown.
@@ -1218,8 +1241,9 @@ impl App {
         }
         drop(v);
         self.launcher.set_viewer_open(false);
-        if by_user && signal_present {
+        if by_user && !signal_lost {
             self.suppress_auto_open = true;
+            self.suppress_since = clock::now_ns();
         }
         let _ = self.cfg.save();
         zlog!("viewer: closed{}", if by_user { " by user" } else { "" });
@@ -1594,7 +1618,9 @@ impl App {
         }
         if fx.ls_scale_now {
             if let Some(v) = &self.viewer {
-                if let Err(e) = lossless::scale_now(v.hwnd.0 as isize, &self.cfg.lossless.ls_hotkey) {
+                // Prefer the hotkey LS itself is configured with (read-only from its settings).
+                let hk = lossless::configured_hotkey().unwrap_or_else(|| self.cfg.lossless.ls_hotkey.clone());
+                if let Err(e) = lossless::scale_now(v.hwnd.0 as isize, &hk) {
                     self.toast(&format!("Lossless Scaling: {e}"));
                 }
             }
@@ -1622,6 +1648,11 @@ impl App {
 
     fn learn_no_signal(&mut self) {
         if self.viewer.is_none() || self.learn.is_some() {
+            return;
+        }
+        let live = self.session.sink.signal.lock().map(|d| d.state(clock::now_ns()).0 == SignalState::Present).unwrap_or(false);
+        if live {
+            self.toast("The picture is live. Turn the console off first, then press Learn.");
             return;
         }
         self.learn = Some(LearnJob { phase: LearnPhase::Viewer, until: clock::now_ns() + 2_500_000_000, prints: Vec::new() });
@@ -1682,6 +1713,19 @@ impl App {
 
     fn tick(&mut self) {
         let now = clock::now_ns();
+        // Resume from sleep: a USB stream can come back silently dead (no error from Media
+        // Foundation). Reopen the device once. A wall-clock jump of > 30 s between ticks (they
+        // run at least every second) means the PC was asleep. Plain stalls never reopen the
+        // device: this card stops streaming by itself when the console is off.
+        let wall = std::time::SystemTime::now();
+        if let Some(prev) = self.last_wall {
+            if wall.duration_since(prev).is_ok_and(|d| d.as_secs() > 30) && self.session.is_open() {
+                zlog!("app: resumed from sleep - reopening the capture device once");
+                self.session.backoff_ms = 1000;
+                self.session.fail(now, "Resumed from sleep, reconnecting".into());
+            }
+        }
+        self.last_wall = Some(wall);
         self.tick_session(now);
         self.tick_learn(now);
         self.tick_watcher(now);
