@@ -43,11 +43,15 @@ pub struct FrameProbe {
     pub exact: u64,
     /// Luma quantized to 4 bits per cell (0..15), row-major 32x18 (change detection).
     pub grid: [u8; CELLS],
+    /// Fraction of dense samples below 12 / above 243: impossible in limited-range (16-235)
+    /// video, so either one being noticeable means the source is full range.
+    pub low_frac: f32,
+    pub high_frac: f32,
 }
 
 impl Default for FrameProbe {
     fn default() -> Self {
-        FrameProbe { mean: 0.0, stddev: 0.0, exact: 0, grid: [0; CELLS] }
+        FrameProbe { mean: 0.0, stddev: 0.0, exact: 0, grid: [0; CELLS], low_frac: 0.0, high_frac: 0.0 }
     }
 }
 
@@ -85,7 +89,7 @@ fn probe_with(width: usize, height: usize, f: impl Fn(usize, usize) -> u8) -> Fr
         }
     }
     let mut h: u64 = 0xcbf29ce484222325;
-    let (mut sum, mut sum2) = (0u64, 0u64);
+    let (mut sum, mut sum2, mut low, mut high) = (0u64, 0u64, 0u32, 0u32);
     for gy in 0..DENSE_H {
         let y = (gy * 2 + 1) * height / (DENSE_H * 2);
         for gx in 0..DENSE_W {
@@ -95,6 +99,8 @@ fn probe_with(width: usize, height: usize, f: impl Fn(usize, usize) -> u8) -> Fr
             h = h.wrapping_mul(0x100000001b3);
             sum += v as u64;
             sum2 += (v as u64) * (v as u64);
+            low += (v < 12) as u32;
+            high += (v > 243) as u32;
         }
     }
     let n = (DENSE_W * DENSE_H) as f64;
@@ -102,6 +108,8 @@ fn probe_with(width: usize, height: usize, f: impl Fn(usize, usize) -> u8) -> Fr
     p.mean = mean as f32;
     p.stddev = (sum2 as f64 / n - mean * mean).max(0.0).sqrt() as f32;
     p.exact = h;
+    p.low_frac = low as f32 / n as f32;
+    p.high_frac = high as f32 / n as f32;
     p
 }
 
@@ -152,6 +160,7 @@ pub struct SignalDetector {
     uniform_since_ns: Option<u64>,
     device_gone: bool,
     opened_ns: u64,
+    full_range: bool,
 }
 
 impl SignalDetector {
@@ -174,7 +183,15 @@ impl SignalDetector {
             uniform_since_ns: None,
             device_gone: false,
             opened_ns: now_ns,
+            full_range: false,
         }
+    }
+
+    /// Colour range for "Auto": true once a frame showed luma below 12 or above 243 on at least
+    /// 0.2 % of the dense samples (impossible for limited-range video). Sticky for this stream.
+    /// Measured: both a PC source and the Xbox reach Zero through the UGREEN 15389 in full range.
+    pub fn full_range_detected(&self) -> bool {
+        self.full_range
     }
 
     /// Call for every frame (cheap: one store).
@@ -191,6 +208,9 @@ impl SignalDetector {
                 self.change_times[self.change_idx % self.change_times.len()] = now_ns;
                 self.change_idx += 1;
             }
+        }
+        if p.low_frac >= 0.002 || p.high_frac >= 0.002 {
+            self.full_range = true;
         }
         if p.stddev < self.uniform_stddev {
             self.uniform_since_ns.get_or_insert(now_ns);
@@ -416,6 +436,20 @@ mod tests {
             n2[y * w * 2 + x * 2] = 199;
             !d2.matches_known(&probe_packed422(&n2, w * 2, w, h, 0))
         });
+    }
+
+    #[test]
+    fn detects_full_range() {
+        let (w, h) = (640, 360);
+        let mut d = SignalDetector::new(0, &[]);
+        d.on_probe(S, probe_packed422(&frame_with_text(w, h, true, 0), w * 2, w, h, 0)); // 16..200: limited
+        assert!(!d.full_range_detected());
+        let mut buf = frame_with_text(w, h, true, 0);
+        for i in (0..buf.len() / 4).step_by(2) {
+            buf[i] = 2; // a dark area below 16
+        }
+        d.on_probe(2 * S, probe_packed422(&buf, w * 2, w, h, 0));
+        assert!(d.full_range_detected());
     }
 
     #[test]

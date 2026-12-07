@@ -443,7 +443,8 @@ fn render_loop(gpu: &Gpu, layer: &CAMetalLayer, sink: &CaptureSink<Frame>, waker
                 let full = match range {
                     1 => false,
                     2 => true,
-                    _ => h.pixfmt == FOURCC_420F,
+                    // Auto: the format says full ('420f'), or the detector saw full-range luma.
+                    _ => h.pixfmt == FOURCC_420F || sink.signal.try_lock().map(|d| d.full_range_detected()).unwrap_or(false),
                 };
                 let params = Params {
                     src_size: [h.w as f32, h.h as f32],

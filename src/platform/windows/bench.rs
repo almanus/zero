@@ -234,6 +234,9 @@ pub fn run_screenshot(opts: &Options, path: &str) -> i32 {
     let mut last_state = (SignalState::Unknown, None);
     let mut last_probe = None;
     let save = |renderer: &mut Renderer, f: &Frame| -> Result<String, String> {
+        if let Ok(d) = sink.signal.lock() {
+            renderer.set_auto_full_range(d.full_range_detected());
+        }
         let (w, h, bgra) = renderer.upload(f).and_then(|_| renderer.snapshot_bgra(cfg.video.range)).map_err(|e| util::hr_text(&e))?;
         let img = Image { width: w, height: h, bgra };
         screenshot::save_png(&img, std::path::Path::new(path))?;

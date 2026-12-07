@@ -162,6 +162,7 @@ pub struct Renderer {
     pub method: UploadMethod,
     upload_ns_sum: u64,
     upload_count: u64,
+    auto_full: bool,
     pub adapter_name: String,
 }
 
@@ -278,6 +279,7 @@ impl Renderer {
                 video: None,
                 method: UploadMethod::from_env(),
                 upload_ns_sum: 0,
+                auto_full: false,
                 upload_count: 0,
                 adapter_name,
             };
@@ -487,11 +489,25 @@ impl Renderer {
         Some(v)
     }
 
-    fn range_consts(range: ColorRange) -> (f32, f32, f32) {
-        match range {
-            ColorRange::Full => (0.0, 1.0, 1.0),
-            ColorRange::Auto | ColorRange::Limited => (16.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0),
+    /// "Auto" follows what the signal detector measured (`set_auto_full_range`).
+    pub fn set_auto_full_range(&mut self, full: bool) {
+        if self.auto_full != full {
+            self.auto_full = full;
+            self.last_cb = None; // force a constant-buffer update
         }
+    }
+
+    pub fn auto_full_range(&self) -> bool {
+        self.auto_full
+    }
+
+    fn range_consts(&self, range: ColorRange) -> (f32, f32, f32) {
+        let full = match range {
+            ColorRange::Full => true,
+            ColorRange::Limited => false,
+            ColorRange::Auto => self.auto_full,
+        };
+        if full { (0.0, 1.0, 1.0) } else { (16.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0) }
     }
 
     fn draw_into(&mut self, rtv: &ID3D11RenderTargetView, d: Dest, range: ColorRange, sharpen: f32) -> Result<()> {
@@ -501,7 +517,7 @@ impl Renderer {
         let srvs = [Some(v.srv0.clone()), v.srv1.clone()];
         let use_sharpen = sharpen > 0.001;
         let ps = self.pixel_shader(packed, use_sharpen)?;
-        let (y_off, y_scale, c_scale) = Self::range_consts(range);
+        let (y_off, y_scale, c_scale) = self.range_consts(range);
         let cb = Cb {
             src: [sw, sh],
             dst: [d.w as f32, d.h as f32],

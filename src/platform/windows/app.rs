@@ -18,7 +18,7 @@ use super::util::{self, ComGuard, Event};
 use super::window::{self, InputEvent, WinEvent, WindowMode};
 use super::{autostart, lossless};
 use crate::core::clock;
-use crate::core::config::{Config, LsMode, PresentMode};
+use crate::core::config::{ColorRange, Config, LsMode, PresentMode};
 use crate::core::controller::{self, Effects};
 use crate::core::hotkeys::{HotkeyMap, Key, Mods};
 use crate::core::modes::{self, DeviceInfo, VideoMode};
@@ -352,6 +352,10 @@ fn render_main(mut c: RenderInit) {
         let mut timing = None;
         let mut used_frame = None;
         if let Some(f) = frame {
+            // "Auto" colour range follows the detector (uncontended try_lock, no blocking).
+            if let Some(full) = sink.as_ref().and_then(|s| s.signal.try_lock().ok().map(|d| d.full_range_detected())) {
+                r.set_auto_full_range(full);
+            }
             match r.upload(&f) {
                 Ok(dt) => {
                     v_upload_ns += dt;
@@ -390,6 +394,14 @@ fn render_main(mut c: RenderInit) {
                     PresentMode::Vsync => "Present: VSync - wait on waitable object, Present(1, 0)".into(),
                 });
                 lines.push(r.swap_info());
+                lines.push(format!(
+                    "Colour range: {}",
+                    match c.params.range {
+                        ColorRange::Auto => if r.auto_full_range() { "auto -> full (detected)" } else { "auto -> limited" },
+                        ColorRange::Limited => "limited (16-235)",
+                        ColorRange::Full => "full (0-255)",
+                    }
+                ));
                 lines.push(format!("Presentation: {pres_mode}"));
                 lines.push(format!(
                     "Upload: {} {}",

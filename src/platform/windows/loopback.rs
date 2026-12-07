@@ -212,6 +212,36 @@ impl Pattern {
         }
     }
 
+    /// Colour test pattern: row 1 = 100% bars (W Y C G M R B K), row 2 = 16-step grey ramp,
+    /// row 3 = 75% bars. Uses ClearView rectangles (no shaders needed).
+    fn show_colour_pattern(&self) {
+        unsafe {
+            let Ok(ctx1) = self.ctx.cast::<ID3D11DeviceContext1>() else { return };
+            let Ok(bb) = self.sc.GetBuffer::<ID3D11Texture2D>(0) else { return };
+            let mut rtv = None;
+            if self.dev.CreateRenderTargetView(&bb, None, Some(&mut rtv)).is_err() {
+                return;
+            }
+            let rtv = rtv.unwrap();
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            bb.GetDesc(&mut d);
+            let (w, h) = (d.Width as i32, d.Height as i32);
+            self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            for (row, level) in [(0, 1.0f32), (2, 0.75f32)] {
+                for (i, (r, g, b)) in colour_bars().iter().enumerate() {
+                    let rect = RECT { left: i as i32 * w / 8, top: row * h / 3, right: (i as i32 + 1) * w / 8, bottom: (row + 1) * h / 3 };
+                    ctx1.ClearView(&rtv, &[r * level, g * level, b * level, 1.0], Some(&[rect]));
+                }
+            }
+            for i in 0..16 {
+                let v = (i * 17) as f32 / 255.0;
+                let rect = RECT { left: i * w / 16, top: h / 3, right: (i + 1) * w / 16, bottom: 2 * h / 3 };
+                ctx1.ClearView(&rtv, &[v, v, v, 1.0], Some(&[rect]));
+            }
+            let _ = self.sc.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+        }
+    }
+
     fn presentation_mode(&self) -> String {
         let Ok(m) = self.sc.cast::<IDXGISwapChainMedia>() else { return "unknown".into() };
         let mut st = DXGI_FRAME_STATISTICS_MEDIA::default();
@@ -235,6 +265,10 @@ impl Drop for Pattern {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+fn colour_bars() -> [(f32, f32, f32); 8] {
+    [(1.0, 1.0, 1.0), (1.0, 1.0, 0.0), (0.0, 1.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)]
 }
 
 /// Mean luma of a 32x18 grid over the central half of the frame.
@@ -377,6 +411,111 @@ fn run_mode(pat: &Pattern, opts: &Options, cfg: &Config, key: &str, trials: u32)
     Ok(ModeResult { key: key.to_string(), lat_ms: lat, misses, pres_mode })
 }
 
+/// Interleaved comparison: one capture session, modes switched in place every `BLOCK`
+/// transitions, so every mode samples the same phase between the HDMI source clock and the
+/// card's own frame clock (which drifts slowly and dominates run-to-run differences).
+fn run_interleaved(pat: &Pattern, opts: &Options, cfg: &Config, keys: &[String], per_mode: u32) -> Result<Vec<ModeResult>, String> {
+    const BLOCK: usize = 15;
+    let evt = Arc::new(Event::new_auto());
+    let e2 = evt.clone();
+    let sink = Arc::new(CaptureSink::new(Box::new(move || e2.set()), SignalDetector::new(clock::now_ns(), &[])));
+    let mut o = opts.clone();
+    o.mode = Some(keys[0].clone());
+    let (mut cap, _dev, _mode): (Capture, _, _) = open_cli(&o, cfg, sink.clone())?;
+    let modes: Vec<_> = keys
+        .iter()
+        .map(|k| cap.native_modes().iter().find(|m| m.key().eq_ignore_ascii_case(k)).cloned().ok_or(format!("mode {k} not offered")))
+        .collect::<Result<_, _>>()?;
+    let samples = Arc::new(Mutex::new(Vec::<Sample>::with_capacity(16384)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let consumer = {
+        let (sink, samples, stop, evt) = (sink.clone(), samples.clone(), stop.clone(), evt.clone());
+        std::thread::spawn(move || {
+            util::boost_current_thread("Games", windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
+            while !stop.load(Ordering::Acquire) {
+                evt.wait(50);
+                while let Some(f) = sink.mailbox.take() {
+                    if let Some(l) = center_luma(&f) {
+                        samples.lock().unwrap().push(Sample { arrival: f.arrival_ns, luma: l });
+                    }
+                }
+            }
+        })
+    };
+    for _ in 0..90 {
+        pump();
+        pat.flip(false);
+    }
+    let mut rng: u64 = 0x9E3779B97F4A7C15 ^ clock::now_ns();
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    // (transition, mode index)
+    let mut transitions: Vec<(Transition, usize)> = Vec::new();
+    let mut counts = vec![0u32; keys.len()];
+    let mut cur = 0usize;
+    let mut white = false;
+    let mut block = 0usize;
+    while counts.iter().any(|&c| c < per_mode) {
+        let mi = block % keys.len();
+        block += 1;
+        if mi != cur {
+            cap.set_mode(&modes[mi])?;
+            cur = mi;
+            // Let the new format settle.
+            for _ in 0..30 {
+                pump();
+                pat.flip(white);
+            }
+        }
+        for _ in 0..BLOCK {
+            let hold = 12 + (next() % 13) as u32;
+            for _ in 0..hold {
+                pump();
+                pat.flip(white);
+            }
+            white = !white;
+            pump();
+            let (t_vb, t_present) = pat.flip(white);
+            transitions.push((Transition { t_vb, t_present, white }, mi));
+            counts[mi] += 1;
+        }
+    }
+    for _ in 0..24 {
+        pump();
+        pat.flip(white);
+    }
+    stop.store(true, Ordering::Release);
+    evt.set();
+    let _ = consumer.join();
+    cap.stop();
+    let s = samples.lock().unwrap();
+    let mut res: Vec<ModeResult> = keys.iter().map(|k| ModeResult { key: k.clone(), lat_ms: vec![], misses: 0, pres_mode: pat.presentation_mode() }).collect();
+    let mut csv = String::from("t_s,mode,latency_ms
+");
+    let t0 = transitions.first().map(|t| t.0.t_vb).unwrap_or(0);
+    for (k, (t, mi)) in transitions.iter().enumerate() {
+        let until = transitions.get(k + 1).map(|n| n.0.t_vb).unwrap_or(u64::MAX);
+        let hit = s.iter().position(|x| x.arrival > t.t_vb && x.arrival < until && if t.white { x.luma > 128.0 } else { x.luma < 64.0 });
+        match hit {
+            Some(i) if i > 0 && (if t.white { s[i - 1].luma < 64.0 } else { s[i - 1].luma > 128.0 }) => {
+                let ms = (s[i].arrival - t.t_vb) as f64 / 1e6;
+                res[*mi].lat_ms.push(ms);
+                csv.push_str(&format!("{:.3},{},{:.2}
+", (t.t_vb - t0) as f64 / 1e9, keys[*mi], ms));
+            }
+            _ => res[*mi].misses += 1,
+        }
+    }
+    let path = crate::core::config::config_dir().join("loopback_series.csv");
+    let _ = std::fs::write(&path, csv);
+    println!("  per-transition series written to {}", path.display());
+    Ok(res)
+}
+
 pub fn run(opts: &Options) -> i32 {
     let _com = ComGuard::init_mta();
     let _tr = TimerResolution::one_ms();
@@ -420,11 +559,49 @@ pub fn run(opts: &Options) -> i32 {
         }
     };
 
+    // "--loopback --screenshot PATH": colour-accuracy capture of the test pattern through
+    // Zero's real conversion shader (the screenshot path), while the pattern stays on screen.
+    if let Some(path) = opts.screenshot_path.clone() {
+        println!("
+  colour test: showing bars + grey ramp, capturing through Zero's shader -> {path}");
+        for _ in 0..10 {
+            pat.show_colour_pattern();
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let mut o = opts.clone();
+        o.loopback = false;
+        let worker = std::thread::spawn(move || super::bench::run_screenshot(&o, &path));
+        while !worker.is_finished() {
+            pump();
+            pat.show_colour_pattern();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let code = worker.join().unwrap_or(1);
+        drop(pat);
+        return code;
+    }
     let keys: Vec<String> = match &opts.mode {
         Some(k) => vec![k.clone()],
         None => DEFAULT_MODES.iter().map(|s| s.to_string()).collect(),
     };
     let mut results = Vec::new();
+    // "--mode A,B[,C]": interleaved comparison in one session.
+    let interleave: Vec<String> = opts.mode.as_deref().filter(|m| m.contains(',')).map(|m| m.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default();
+    let keys = if interleave.is_empty() { keys } else {
+        println!("
+  interleaved comparison of {} ({} transitions each, switching every 15)...", interleave.join(" vs "), trials);
+        match run_interleaved(&pat, opts, &cfg, &interleave, trials) {
+            Ok(r) => {
+                for m in &r {
+                    println!("    {}: {} ok, {} missed | median {:.1} ms | mean {:.1} | min {:.1} | p90 {:.1} | max {:.1}", m.key, m.lat_ms.len(), m.misses, pct(&m.lat_ms, 0.5), m.lat_ms.iter().sum::<f64>() / m.lat_ms.len().max(1) as f64, pct(&m.lat_ms, 0.0), pct(&m.lat_ms, 0.9), pct(&m.lat_ms, 1.0));
+                }
+                results = r;
+            }
+            Err(e) => println!("    failed: {e}"),
+        }
+        Vec::new()
+    };
     for k in &keys {
         println!("\n  measuring {k} ({trials} transitions)...");
         match run_mode(&pat, opts, &cfg, k, trials) {
