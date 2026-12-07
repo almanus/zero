@@ -119,6 +119,7 @@ Conclusions (software timestamps; see the loopback section above for the real en
 | Console already on, motionless dashboard | opened after 4.7 s (detailed still picture counts as live after 3 s) |
 | Card USB unplugged while viewing (live) | disconnect detected at once, no webcam fallback, viewer closed after the grace period, retries with backoff |
 | Card plugged back in (live) | recovered automatically: device reopened, viewer reopened on signal (took 16 s, then 15 s on a re-test because the unplugged card was only looked for every 2/4/8 s — now it is looked for every second while unplugged (device list only, no camera toast) and an open that fails right after re-enumeration is retried after 1 s) |
+| Card plugged back in, final build (live) | **device found and streaming ~1 s after replugging**; the viewer now closes 3 s after an unplug (as for console off) and the watcher reopens it on replug |
 
 ## Audio
 

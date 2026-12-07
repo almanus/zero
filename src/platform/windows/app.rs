@@ -787,8 +787,11 @@ impl App {
             // Only touch the Run key when it is wrong; never undo a "disabled" choice made in
             // Task Manager's Startup apps (only the settings toggle does that).
             let want = self.cfg.auto.start_at_login;
+            // A ZERO_CONFIG_DIR override (tests, portable setups) must not touch the global Run
+            // key: the entry it would write could not even find that config at login.
+            let portable = std::env::var_os("ZERO_CONFIG_DIR").is_some();
             let registered = autostart::registered_command();
-            let needs = if want {
+            let needs = !portable && if want {
                 registered != autostart::command_line().ok() && !autostart::disabled_in_task_manager()
             } else {
                 registered.is_some()
@@ -1799,7 +1802,16 @@ impl App {
             }
             return;
         }
-        let (state, reason) = self.session.sink.signal.lock().map(|d| d.state(now)).unwrap_or((SignalState::Unknown, None));
+        // While the device is gone (open failed / not connected, between retries), the session's
+        // sink is a fresh one per retry whose detector would say Unknown and reset the grace timer
+        // every second. Treat that time as Lost(DeviceGone) so an unplug closes the viewer after
+        // the same grace period as a console power-off; the watcher reopens it on replug.
+        let device_missing = !self.session.is_open() && self.session.pending.is_none() && !self.session.error.is_empty();
+        let (state, reason) = if device_missing {
+            (SignalState::Lost, Some(LossReason::DeviceGone))
+        } else {
+            self.session.sink.signal.lock().map(|d| d.state(now)).unwrap_or((SignalState::Unknown, None))
+        };
         let status = if !self.session.is_open() {
             if self.session.error.is_empty() { "Connecting…".to_string() } else { self.session.error.clone() }
         } else {
