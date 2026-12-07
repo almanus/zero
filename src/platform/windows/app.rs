@@ -557,6 +557,12 @@ impl Session {
     /// Schedule a reopen after a failure with exponential backoff.
     fn fail(&mut self, now: u64, msg: String) {
         self.close();
+        // The card just reappeared (the previous failure was "not connected"): right after USB
+        // enumeration it often refuses to stream for a moment. Retry fast instead of using the
+        // backoff that grew while it was unplugged (measured: 10 s extra wait otherwise).
+        if self.error.starts_with("No capture device connected") && !msg.starts_with("No capture device connected") {
+            self.backoff_ms = 1000;
+        }
         zlog!("capture: {msg} - retrying in {:.0} s", self.backoff_ms as f64 / 1000.0);
         self.error = msg;
         self.retry_at = Some(now + self.backoff_ms * 1_000_000);
@@ -1756,7 +1762,9 @@ impl App {
                 CaptureEvent::Error(m) => zlog!("capture: {m}"),
             }
         }
-        if let Some(m) = lost {
+        // A loss event for a session that already failed (e.g. reported by both the open result
+        // and the capture callback) must not fail it twice and double the backoff.
+        if let Some(m) = lost.filter(|_| self.session.is_open()) {
             self.session.fail(now, m.clone());
             self.toast(&m);
             self.push_overlay();

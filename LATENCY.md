@@ -117,6 +117,8 @@ Conclusions (software timestamps; see the loopback section above for the real en
 | Console turned off with the viewer open (live) | **closed 3.0 s after No Signal**, card kept open, switched to watch mode in 21 ms |
 | Console turned on again (live) | **viewer reopened automatically** (switch to 1080p60 in 0.54 s, still the same single device open) |
 | Console already on, motionless dashboard | opened after 4.7 s (detailed still picture counts as live after 3 s) |
+| Card USB unplugged while viewing (live) | disconnect detected at once, no webcam fallback, viewer closed after the grace period, retries with backoff |
+| Card plugged back in (live) | recovered automatically: device reopened, viewer reopened on signal (took 16 s; first open right after enumeration failed and the backoff had grown to 10 s — now retries after 1 s when the card reappears) |
 
 ## Audio
 
