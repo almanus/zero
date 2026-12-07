@@ -63,6 +63,9 @@ luma below 16, which limited-range video can't contain. The old "Auto" assumed l
 of the probe's samples fall below 12 or above 243, and stays full for the session. The stats overlay shows the
 detected range.
 
+Verified on the live Xbox dashboard afterwards: pure-black pixels **10.5 % → 0.06 %**, clipped whites
+**1.59 % → 0.07 %**, darkest 5 % of the picture at level 16 instead of 0 (shadow detail back).
+
 ## Capture mode comparison (measured, `Zero --bench 10 --mode KEY`)
 
 | Mode | fps | Frame jitter (sd) | OS capture | Lock + copy | CPU (1 core) |

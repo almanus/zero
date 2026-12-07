@@ -15,14 +15,15 @@
 - [x] Mode comparison bench; probe moved off the publish path
 - [x] Adversarial review + fixes (device fallback, manual close, autostart, release order, resume from sleep, macOS)
 - [x] 30 min soak with live Xbox
+- [x] HDMI loopback latency (`Zero --loopback`): card 33-50 ms; YUY2 1080p60 verified best
+- [x] Colour accuracy via loopback; Auto range now detects full range (verified on Xbox)
 
 ## Needs the user
 - [ ] Auto-close: turn the console off with the viewer open (expect close after 3 s), on again (expect reopen)
 - [ ] Unplug / replug the card while the viewer is open
-- [ ] Glass-to-glass latency with a phone (see LATENCY.md)
+- [ ] Optional: whole-chain check with a phone (see LATENCY.md); A/V sync with a microphone
 - [ ] Lossless Scaling: create the profile, test Scale now while LS runs elevated, measure added latency
 
 ## Next
-- [ ] Automated loopback latency test (PC HDMI out -> card): `Zero --loopback`
 - [ ] Move audio restart off the UI thread (can block up to 5 s on device changes)
 - [ ] Run on a real Mac (start with `Zero --list-modes`)
