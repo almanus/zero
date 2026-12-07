@@ -1662,7 +1662,7 @@ impl App {
         if self.viewer.is_none() || self.learn.is_some() {
             return;
         }
-        let live = self.session.sink.signal.lock().map(|d| d.state(clock::now_ns()).0 == SignalState::Present).unwrap_or(false);
+        let live = self.session.sink.signal.lock().map(|d| d.is_changing(clock::now_ns())).unwrap_or(false);
         if live {
             self.toast("The picture is live. Turn the console off first, then press Learn.");
             return;

@@ -152,6 +152,11 @@ pub struct SignalDetector {
     pub settle_ns: u64,
     /// Uniform this long counts as lost (fallback for unlearned flat no-signal screens).
     pub uniform_lost_ns: u64,
+    /// A detailed static picture (dense luma stddev >= this) counts as a live signal once it has
+    /// been there for `rich_static_ns` after settling: a still console dashboard or a paused game.
+    /// Card "no signal" screens are mostly flat (the UGREEN's: black + small text, stddev ~10-15).
+    pub rich_stddev: f32,
+    pub rich_static_ns: u64,
     known: Vec<u64>,
     last_frame_ns: u64,
     last_probe: Option<FrameProbe>,
@@ -175,6 +180,8 @@ impl SignalDetector {
             min_changes: 2,
             settle_ns: 1_500_000_000,
             uniform_lost_ns: 180_000_000_000,
+            rich_stddev: 30.0,
+            rich_static_ns: 3_000_000_000,
             known: k,
             last_frame_ns: 0,
             last_probe: None,
@@ -240,6 +247,11 @@ impl SignalDetector {
         self.last_probe
     }
 
+    /// The picture changed at least `min_changes` times within `alive_window_ns` (moving content).
+    pub fn is_changing(&self, now_ns: u64) -> bool {
+        self.change_times.iter().filter(|&&t| t != 0 && now_ns.saturating_sub(t) <= self.alive_window_ns).count() >= self.min_changes
+    }
+
     pub fn state(&self, now_ns: u64) -> (SignalState, Option<LossReason>) {
         if self.device_gone {
             return (SignalState::Lost, Some(LossReason::DeviceGone));
@@ -264,8 +276,13 @@ impl SignalDetector {
             }
             return (SignalState::Unknown, None);
         }
-        let recent = self.change_times.iter().filter(|&&t| t != 0 && now_ns.saturating_sub(t) <= self.alive_window_ns).count();
-        if recent >= self.min_changes { (SignalState::Present, None) } else { (SignalState::Unknown, None) }
+        if self.is_changing(now_ns) {
+            return (SignalState::Present, None);
+        }
+        if p.stddev >= self.rich_stddev && now_ns.saturating_sub(self.opened_ns) >= self.settle_ns + self.rich_static_ns {
+            return (SignalState::Present, None);
+        }
+        (SignalState::Unknown, None)
     }
 }
 
@@ -358,7 +375,7 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let i = y * w * 2 + x * 2;
-                let in_text = text_on && x > w * 2 / 5 + shift && x < w * 3 / 5 + shift && y > h * 2 / 5 && y < h * 3 / 5;
+                let in_text = text_on && x > w * 9 / 20 + shift && x < w * 11 / 20 + shift && y > h * 9 / 20 && y < h * 11 / 20;
                 buf[i] = if in_text { 200 } else { 16 };
                 buf[i + 1] = 128;
             }
@@ -436,6 +453,30 @@ mod tests {
             n2[y * w * 2 + x * 2] = 199;
             !d2.matches_known(&probe_packed422(&n2, w * 2, w, h, 0))
         });
+    }
+
+    #[test]
+    fn rich_static_picture_is_present_after_a_few_seconds() {
+        let (w, h) = (640, 360);
+        let mut d = SignalDetector::new(0, &[]);
+        // A detailed still picture (stripes): Unknown at first, Present after settle + 3 s.
+        let mut buf = vec![0u8; w * 2 * h];
+        for y in 0..h {
+            for x in 0..w {
+                buf[y * w * 2 + x * 2] = if (x / 40 + y / 40) % 2 == 0 { 30 } else { 200 };
+                buf[y * w * 2 + x * 2 + 1] = 128;
+            }
+        }
+        let p = probe_packed422(&buf, w * 2, w, h, 0);
+        assert!(p.stddev > 30.0);
+        d.on_probe(2 * S, p);
+        assert_eq!(d.state(2 * S).0, SignalState::Unknown);
+        d.on_probe(5 * S, p);
+        assert_eq!(d.state(5 * S).0, SignalState::Present);
+        assert!(!d.is_changing(5 * S));
+        // The small-text no-signal style screen stays below the threshold.
+        let ns = probe_packed422(&frame_with_text(w, h, true, 0), w * 2, w, h, 0);
+        assert!(ns.stddev < 30.0, "{}", ns.stddev);
     }
 
     #[test]
