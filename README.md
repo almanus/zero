@@ -10,6 +10,18 @@ Zero puts each captured frame on screen as fast as the hardware allows. Everythi
 * **Core:** Rust. No frame queues: the capture callback writes into a single lock-free "latest frame" slot and the
   renderer always shows the newest frame. Color conversion (BT.709, limited/full) and scaling happen in one GPU pass.
 
+## Download (Windows)
+
+1. Go to the [**Releases**](../../releases/latest) page and download `Zero-windows-x64.zip`.
+2. Unzip it anywhere and run `Zero.exe`. There is no installer and nothing else to install.
+3. Plug in your USB capture card and the console picture appears. Set the console to 1080p60, SDR, VRR off.
+
+Windows SmartScreen may say "unknown publisher" because the exe is not code-signed: click **More info → Run anyway**.
+It was tested with a UGREEN 15389 USB3 card (YUY2 1080p60) on Windows 11; other UVC cards should work but are untested.
+Windows will show its normal "camera in use" notification each time the card is opened. Zero needs no network access.
+
+On macOS, build it yourself (see below).
+
 ## Using it
 
 | | |
