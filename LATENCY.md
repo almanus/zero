@@ -118,7 +118,7 @@ Conclusions (software timestamps; see the loopback section above for the real en
 | Console turned on again (live) | **viewer reopened automatically** (switch to 1080p60 in 0.54 s, still the same single device open) |
 | Console already on, motionless dashboard | opened after 4.7 s (detailed still picture counts as live after 3 s) |
 | Card USB unplugged while viewing (live) | disconnect detected at once, no webcam fallback, viewer closed after the grace period, retries with backoff |
-| Card plugged back in (live) | recovered automatically: device reopened, viewer reopened on signal (took 16 s; first open right after enumeration failed and the backoff had grown to 10 s — now retries after 1 s when the card reappears) |
+| Card plugged back in (live) | recovered automatically: device reopened, viewer reopened on signal (took 16 s, then 15 s on a re-test because the unplugged card was only looked for every 2/4/8 s — now it is looked for every second while unplugged (device list only, no camera toast) and an open that fails right after re-enumeration is retried after 1 s) |
 
 ## Audio
 

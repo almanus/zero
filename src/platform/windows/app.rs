@@ -557,16 +557,24 @@ impl Session {
     /// Schedule a reopen after a failure with exponential backoff.
     fn fail(&mut self, now: u64, msg: String) {
         self.close();
+        let not_connected = msg.starts_with("No capture device connected");
         // The card just reappeared (the previous failure was "not connected"): right after USB
         // enumeration it often refuses to stream for a moment. Retry fast instead of using the
         // backoff that grew while it was unplugged (measured: 10 s extra wait otherwise).
-        if self.error.starts_with("No capture device connected") && !msg.starts_with("No capture device connected") {
+        if self.error.starts_with("No capture device connected") && !not_connected {
             self.backoff_ms = 1000;
         }
-        zlog!("capture: {msg} - retrying in {:.0} s", self.backoff_ms as f64 / 1000.0);
+        // While the card is unplugged, look for it every second: that is only a device list
+        // (no device open, no camera toast), so the reconnect happens ~1 s after replugging.
+        let wait_ms = if not_connected { 1000 } else { self.backoff_ms };
+        if !(not_connected && self.error == msg) {
+            zlog!("capture: {msg} - retrying in {:.0} s", wait_ms as f64 / 1000.0);
+        }
         self.error = msg;
-        self.retry_at = Some(now + self.backoff_ms * 1_000_000);
-        self.backoff_ms = (self.backoff_ms * 2).min(10_000);
+        self.retry_at = Some(now + wait_ms * 1_000_000);
+        if !not_connected {
+            self.backoff_ms = (self.backoff_ms * 2).min(10_000);
+        }
     }
     fn device_name(&self) -> Option<String> {
         self.cap.as_ref().map(|c| c.device().name.clone()).or_else(|| self.fake.as_ref().map(|_| "Synthetic source".to_string()))
