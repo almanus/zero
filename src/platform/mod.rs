@@ -115,6 +115,10 @@ pub struct Options {
     pub soak_secs: Option<u32>,
     /// Save a screenshot of the first good frame to this path and exit (for automated checks).
     pub screenshot_path: Option<String>,
+    /// HDMI loopback latency test (PC HDMI out -> card input), Windows only.
+    pub loopback: bool,
+    /// Transitions per mode for the loopback test (default 60).
+    pub loopback_trials: Option<u32>,
 }
 
 impl Options {
@@ -131,6 +135,8 @@ impl Options {
                 "--soak" => o.soak_secs = it.next().and_then(|s| s.parse().ok()).or(Some(1800)),
                 "--stopwatch" => o.stopwatch = true,
                 "--screenshot" => o.screenshot_path = it.next(),
+                "--loopback" => o.loopback = true,
+                "--trials" => o.loopback_trials = it.next().and_then(|s| s.parse().ok()),
                 _ => eprintln!("unknown argument {a:?} (try --help)"),
             }
         }
@@ -149,6 +155,8 @@ pub fn print_help() {
            --bench SECS        headless capture benchmark (timing stats), then exit\n\
            --soak SECS         run the viewer for SECS, logging stats every 10 s\n\
            --stopwatch         start with the latency stopwatch overlay\n\
-           --screenshot PATH   save the first good frame as PNG and exit\n"
+           --screenshot PATH   save the first good frame as PNG and exit\n\
+           --loopback          HDMI loopback latency test (PC HDMI out -> card in; Windows)\n\
+           --trials N          transitions per mode for --loopback (default 60)\n"
     );
 }

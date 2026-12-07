@@ -7,6 +7,7 @@ pub mod bench;
 pub mod capture;
 pub mod fake;
 pub mod lossless;
+pub mod loopback;
 pub mod render;
 pub mod screenshot;
 pub mod tray;
@@ -23,6 +24,9 @@ pub fn run(opts: Options) -> i32 {
     util::attach_console();
     if opts.list_modes {
         return list_modes_cli();
+    }
+    if opts.loopback {
+        return loopback::run(&opts);
     }
     if opts.bench_secs.is_some() {
         return bench::run_bench(&opts);
