@@ -113,9 +113,10 @@ Conclusions (software timestamps; see the loopback section above for the real en
 |---|---|
 | Watcher CPU (card open at NV12 720×480 @ 10 fps) | 0.42 % of one core, 16.5 MB RAM |
 | Console off, 25 min, card showing its "No Signal" screen | **0 false opens** |
-| Console on, static dashboard → viewer opened | 12.6 s (a boot animation triggers it within ~1–2 s) |
 | Watch mode → viewer mode switch (no device reopen) | 0.32 s |
-| Closing after the console turns off | grace period (default 3 s) after the exact "No Signal" screen or a stall |
+| Console turned off with the viewer open (live) | **closed 3.0 s after No Signal**, card kept open, switched to watch mode in 21 ms |
+| Console turned on again (live) | **viewer reopened automatically** (switch to 1080p60 in 0.54 s, still the same single device open) |
+| Console already on, motionless dashboard | opened after 4.7 s (detailed still picture counts as live after 3 s) |
 
 ## Audio
 

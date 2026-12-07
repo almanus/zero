@@ -17,9 +17,9 @@
 - [x] 30 min soak with live Xbox
 - [x] HDMI loopback latency (`Zero --loopback`): card 33-50 ms; YUY2 1080p60 verified best
 - [x] Colour accuracy via loopback; Auto range now detects full range (verified on Xbox)
+- [x] Live auto open/close with console power: closes 3.0 s after off, reopens on power-on, one device open throughout
 
 ## Needs the user
-- [ ] Auto-close: turn the console off with the viewer open (expect close after 3 s), on again (expect reopen)
 - [ ] Unplug / replug the card while the viewer is open
 - [ ] Optional: whole-chain check with a phone (see LATENCY.md); A/V sync with a microphone
 - [ ] Lossless Scaling: create the profile, test Scale now while LS runs elevated, measure added latency
