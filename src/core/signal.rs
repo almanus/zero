@@ -22,6 +22,11 @@
 pub const GRID_W: usize = 32;
 pub const GRID_H: usize = 18;
 pub const CELLS: usize = GRID_W * GRID_H;
+/// Settle time after a *fresh* device open (PC boot, card replug, wake from sleep). Measured:
+/// the UGREEN 15389 shows a changing picture for its first seconds after USB power-up, which
+/// otherwise looks exactly like a console booting (it opened the viewer 2.6 s after a replug
+/// with the console off). In-place mode switches keep the short `settle_ns`.
+pub const FRESH_OPEN_SETTLE_NS: u64 = 8_000_000_000;
 pub const DENSE_W: usize = 160;
 pub const DENSE_H: usize = 90;
 
@@ -194,6 +199,19 @@ impl SignalDetector {
         }
     }
 
+    /// Detector for a freshly opened device: ignores the card's power-up picture for
+    /// `FRESH_OPEN_SETTLE_NS` before anything can count as a live signal.
+    pub fn new_fresh(now_ns: u64, known: &[String]) -> SignalDetector {
+        let mut d = SignalDetector::new(now_ns, known);
+        d.settle_ns = FRESH_OPEN_SETTLE_NS;
+        d
+    }
+
+    /// Nanoseconds since this detector (stream) started.
+    pub fn age_ns(&self, now_ns: u64) -> u64 {
+        now_ns.saturating_sub(self.opened_ns)
+    }
+
     /// Colour range for "Auto": true once a frame showed luma below 12 or above 243 on at least
     /// 0.2 % of the dense samples (impossible for limited-range video). Sticky for this stream.
     /// Measured: both a PC source and the Xbox reach Zero through the UGREEN 15389 in full range.
@@ -332,6 +350,12 @@ impl AutoLauncher {
         self.viewer_open
     }
 
+    /// The viewer was opened *because* a signal was detected: it may auto-close as soon as the
+    /// signal is lost (the "seen a signal" protection only exists for manual opens).
+    pub fn mark_signal_seen(&mut self) {
+        self.seen_signal_this_session = true;
+    }
+
     /// Feed the current signal state; returns an event when the viewer should open/close.
     pub fn update(&mut self, now_ns: u64, state: SignalState) -> Option<AutoEvent> {
         let active = self.enabled && !self.paused;
@@ -395,6 +419,33 @@ mod tests {
         assert_eq!(a.update(4 * S + 1, SignalState::Present), None);
         assert_eq!(a.update(5 * S, SignalState::Lost), None);
         assert_eq!(a.update(8 * S + 1, SignalState::Lost), Some(AutoEvent::CloseViewer));
+    }
+
+    #[test]
+    fn auto_opened_viewer_closes_without_seeing_signal_again() {
+        let mut a = AutoLauncher::new(true, 3.0);
+        a.set_viewer_open(true);
+        a.mark_signal_seen();
+        assert_eq!(a.update(0, SignalState::Lost), None);
+        assert_eq!(a.update(3 * S + 1, SignalState::Lost), Some(AutoEvent::CloseViewer));
+    }
+
+    #[test]
+    fn fresh_open_ignores_power_up_animation() {
+        let (w, h) = (640, 360);
+        let mut d = SignalDetector::new_fresh(0, &[]);
+        let a = frame_with_text(w, h, true, 0);
+        let b = frame_with_text(w, h, true, w / 8);
+        for i in 0..28u64 {
+            let f = if i % 2 == 0 { &a } else { &b };
+            d.on_probe(i * 250 * MS, probe_packed422(f, w * 2, w, h, 0));
+            assert_ne!(d.state(i * 250 * MS).0, SignalState::Present, "power-up animation at {} ms", i * 250);
+        }
+        for i in 34..40u64 {
+            let f = if i % 2 == 0 { &a } else { &b };
+            d.on_probe(i * 250 * MS, probe_packed422(f, w * 2, w, h, 0));
+        }
+        assert_eq!(d.state(40 * 250 * MS).0, SignalState::Present);
     }
 
     #[test]

@@ -791,8 +791,9 @@ impl App {
             // key: the entry it would write could not even find that config at login.
             let portable = std::env::var_os("ZERO_CONFIG_DIR").is_some();
             let registered = autostart::registered_command();
+            // Also migrate a legacy Run entry (delayed ~2 min by Windows) to the logon task.
             let needs = !portable && if want {
-                registered != autostart::command_line().ok() && !autostart::disabled_in_task_manager()
+                (registered != autostart::command_line().ok() || autostart::legacy_run_entry()) && !autostart::disabled_in_task_manager()
             } else {
                 registered.is_some()
             };
@@ -913,9 +914,10 @@ impl App {
         self.learn.as_ref().is_some_and(|l| l.phase == LearnPhase::Watch)
     }
 
+    /// Sink for a fresh device open: its detector ignores the card's power-up picture.
     fn new_sink(&self) -> Arc<CaptureSink<Frame>> {
         let w = self.render_wake.clone();
-        Arc::new(CaptureSink::new(Box::new(move || w.set()), SignalDetector::new(clock::now_ns(), &self.cfg.auto.no_signal_fingerprints)))
+        Arc::new(CaptureSink::new(Box::new(move || w.set()), SignalDetector::new_fresh(clock::now_ns(), &self.cfg.auto.no_signal_fingerprints)))
     }
 
     /// Start opening the device on a worker thread.
@@ -1094,13 +1096,28 @@ impl App {
         // "No signal" (stall, uniform or a learned no-signal screen) is never a reason to
         // reopen the device: the open stream simply resumes delivering when HDMI comes back.
         let state = self.session.sink.signal.lock().map(|d| d.state(now).0).unwrap_or(SignalState::Unknown);
+        // Diagnostics: trace what the detector sees during a fresh open's settle window (where
+        // a card's power-up picture lives). A few lines per device open, never during play.
+        if let Ok(d) = self.session.sink.signal.lock() {
+            let age = d.age_ns(now);
+            if d.settle_ns > 2_000_000_000 && age < d.settle_ns + 4_000_000_000 {
+                if let Some(p) = d.last_probe() {
+                    zlog!("trace: +{:.2}s {:?} mean {:.1} sd {:.1} changing {}", age as f64 / 1e9, state, p.mean, p.stddev, d.is_changing(now));
+                }
+            }
+        }
         // The suppression ends when the console goes off (Lost) or after 15 minutes.
         if self.suppress_auto_open && (state == SignalState::Lost || now.saturating_sub(self.suppress_since) > 15 * 60 * 1_000_000_000) {
             self.suppress_auto_open = false;
         }
         if let Some(AutoEvent::OpenViewer) = self.launcher.update(now, state) {
             if !self.suppress_auto_open {
-                zlog!("watcher: signal present -> opening viewer");
+                let why = self.session.sink.signal.lock().ok().and_then(|d| d.last_probe().map(|p| (d.age_ns(now), d.is_changing(now), p.stddev)));
+                if let Some((age, changing, sd)) = why {
+                    zlog!("watcher: signal present ({}, sd {:.1}, stream age {:.1} s) -> opening viewer", if changing { "moving picture" } else { "detailed still picture" }, sd, age as f64 / 1e9);
+                } else {
+                    zlog!("watcher: signal present -> opening viewer");
+                }
                 self.open_viewer(true);
             }
         }
@@ -1221,6 +1238,9 @@ impl App {
             SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         }
         self.launcher.set_viewer_open(true);
+        if auto {
+            self.launcher.mark_signal_seen();
+        }
         if self.session.is_open() {
             self.on_capture_changed();
         }

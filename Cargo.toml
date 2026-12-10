@@ -87,3 +87,6 @@ strip = true
 [profile.dev]
 panic = "abort"
 opt-level = 1
+
+[build-dependencies]
+embed-resource = "3.0.12"

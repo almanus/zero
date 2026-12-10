@@ -525,7 +525,7 @@ impl App {
         self.rt.modes = picker;
         self.sink.stats.reset(mode.frame_interval_ns());
         if let Ok(mut s) = self.sink.signal.lock() {
-            *s = SignalDetector::new(now, &self.cfg.auto.no_signal_fingerprints);
+            *s = SignalDetector::new_fresh(now, &self.cfg.auto.no_signal_fingerprints);
         }
         let _ = self.sink.take_events();
         self.sink.mailbox.clear();
@@ -1103,6 +1103,7 @@ impl App {
                 Some(AutoEvent::OpenViewer) if self.viewer.is_none() => {
                     crate::zlog!("signal detected: opening viewer");
                     self.open_viewer();
+                    self.auto.mark_signal_seen();
                 }
                 Some(AutoEvent::CloseViewer) if self.viewer.is_some() && self.shot_target.is_none() && self.opts.soak_secs.is_none() => {
                     crate::zlog!("signal lost for {:.1} s: closing viewer", self.cfg.auto.grace_secs);

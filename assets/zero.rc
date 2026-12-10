@@ -1,0 +1,28 @@
+// Windows resources for Zero.exe: application icon + version information.
+1 ICON "zero.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Zero"
+      VALUE "FileDescription", "Zero - low-latency capture viewer"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "InternalName", "Zero"
+      VALUE "LegalCopyright", "MIT License"
+      VALUE "OriginalFilename", "Zero.exe"
+      VALUE "ProductName", "Zero"
+      VALUE "ProductVersion", "0.1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
