@@ -8,7 +8,8 @@
 //! cargo run --example ui_demo -- --auto          scripted run of the real window path, timed per phase
 //! ```
 //! Interactive keys (when not used by the UI or a hotkey): T toast, D cycle system/dark/light,
-//! N toggle "No signal", Esc leaves full screen. Hotkeys are the defaults from `Config`
+//! N toggle "No signal", B cycle the background (sunset city, bright busy, dark scene), Esc
+//! leaves full screen. Hotkeys are the defaults from `Config`
 //! (F11 full screen, Ctrl+M mute, F3 stats, F9 stopwatch, F12 "screenshot", Ctrl+, settings, Ctrl+Q quit).
 
 #[cfg(not(windows))]
@@ -194,15 +195,48 @@ mod win {
     // ------------------------------------------------------------------ D3D11
 
     const HLSL: &str = r#"
-cbuffer C : register(b0) { float t; float w; float h; float pad; };
+cbuffer C : register(b0) { float t; float w; float h; float scene; };
 struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VO vs(uint id : SV_VertexID) {
     VO o; float2 p = float2((id << 1) & 2, id & 2);
     o.uv = p; o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1); return o;
 }
 float hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+float3 rainbow(float x) { return saturate(abs(frac(x + float3(0.0, 0.33, 0.67)) * 6.0 - 3.0) - 1.0); }
+// Bright and busy: sunlit sky, diagonal rainbow stripes, thin dark lines, white blocks (a HUD-ish game frame).
+float3 bright(float2 uv, float2 px) {
+    float3 col = lerp(float3(0.55, 0.80, 1.0), float3(1.0, 0.97, 0.88), uv.y);
+    float d = (px.x + px.y * 0.6) / 46.0 - t * 0.3;
+    float band = frac(d);
+    float3 stripe = lerp(rainbow(floor(d) * 0.13), float3(1.0, 1.0, 1.0), 0.15);
+    if (uv.y > 0.35 && band < 0.55) col = stripe;
+    if (frac(px.x / 28.0) < 0.06 || frac(px.y / 28.0) < 0.06) col *= 0.18;
+    float2 c = floor(px / float2(150.0, 70.0));
+    float2 f = frac(px / float2(150.0, 70.0));
+    if (hash(c) > 0.72 && f.x > 0.15 && f.x < 0.85 && f.y > 0.25 && f.y < 0.75) col = float3(1.0, 1.0, 1.0);
+    float sun = length(px - float2(w * 0.78, h * 0.18));
+    col = lerp(col, float3(1.0, 0.98, 0.9), smoothstep(90.0, 70.0, sun));
+    return col;
+}
+// A dark scene: night street, dim walls, a few bright lights and a neon line.
+float3 night(float2 uv, float2 px) {
+    float3 col = lerp(float3(0.015, 0.02, 0.05), float3(0.05, 0.04, 0.06), uv.y);
+    float2 c = floor(px / 120.0);
+    float2 f = frac(px / 120.0) - 0.5;
+    float r = length(f);
+    float lit = step(0.8, hash(c));
+    col += lit * float3(1.0, 0.75, 0.4) * smoothstep(0.12, 0.02, r);
+    col += lit * float3(1.0, 0.6, 0.3) * 0.15 * exp(-r * 8.0);
+    float neon = abs(uv.y - 0.9 - 0.02 * sin(px.x / 90.0 + t));
+    col += float3(0.1, 0.9, 1.0) * smoothstep(0.004, 0.0, neon);
+    col += float3(0.1, 0.9, 1.0) * 0.25 * exp(-neon * 120.0);
+    if (frac(px.x / 64.0) < 0.03) col += 0.03;
+    return col;
+}
 float4 ps(VO i) : SV_Target {
     float2 uv = i.uv; float asp = w / h; float2 p = float2((uv.x - 0.5) * asp, uv.y - 0.5);
+    if (scene > 0.5 && scene < 1.5) return float4(bright(uv, uv * float2(w, h)), 1.0);
+    if (scene > 1.5) return float4(night(uv, uv * float2(w, h)), 1.0);
     float3 col = lerp(float3(1.0, 0.56, 0.28), float3(0.12, 0.20, 0.55), saturate((0.75 - uv.y) * 1.5));
     float d = length(p - float2(0.45 * sin(t * 0.15), -0.12));
     col = lerp(col, float3(1.0, 0.92, 0.65), smoothstep(0.105, 0.095, d));
@@ -324,10 +358,11 @@ float4 ps(VO i) : SV_Target {
             }
         }
 
-        /// The fake "video": an animated sunset city (sharp details make the blur visible).
-        pub fn draw_video(&self, rtv: &ID3D11RenderTargetView, w: u32, h: u32, t: f32) {
+        /// The fake "video": an animated sunset city (sharp details make the blur visible), a
+        /// bright busy frame or a dark scene (`scene` 0, 1, 2).
+        pub fn draw_video(&self, rtv: &ID3D11RenderTargetView, w: u32, h: u32, t: f32, scene: u32) {
             unsafe {
-                let data = [t, w as f32, h as f32, 0.0f32];
+                let data = [t, w as f32, h as f32, scene as f32];
                 self.ctx.UpdateSubresource(&self.cb, 0, None, data.as_ptr() as _, 0, 0);
                 self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
                 self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
@@ -481,12 +516,14 @@ float4 ps(VO i) : SV_Target {
         timings: Vec<Timing>,
         /// Idle gap before each measured frame (emulates drawing once per video frame).
         gap_ms: u64,
+        /// Background: 0 sunset city, 1 bright busy, 2 dark scene.
+        scene: u32,
     }
 
     impl Bench<'_> {
         fn frame(&mut self, ui: &mut Ui, now: u64) -> Result<()> {
             let rtv = self.off.rtv.clone().unwrap();
-            self.gpu.draw_video(&rtv, self.off.w, self.off.h, now as f32 / 1e9);
+            self.gpu.draw_video(&rtv, self.off.w, self.off.h, now as f32 / 1e9, self.scene);
             let st = self.fake.state(now, self.off.w, self.off.h, self.scale, self.dark);
             if ui.needs_draw(&st) {
                 ui.draw(&self.off.sc, &st)?;
@@ -508,7 +545,7 @@ float4 ps(VO i) : SV_Target {
             let mut renders0 = 0;
             for i in 0..n + 10 {
                 let rtv = self.off.rtv.clone().unwrap();
-                self.gpu.draw_video(&rtv, self.off.w, self.off.h, now as f32 / 1e9);
+                self.gpu.draw_video(&rtv, self.off.w, self.off.h, now as f32 / 1e9, self.scene);
                 let st = self.fake.state(now, self.off.w, self.off.h, self.scale, self.dark);
                 let mut cpu = 0.0;
                 if self.gap_ms > 0 {
@@ -557,7 +594,7 @@ float4 ps(VO i) : SV_Target {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
         let gpu = Gpu::new()?;
         let off = Offscreen::new(&gpu, 1920, 1080)?;
-        let mut b = Bench { gpu: &gpu, off, fake: Fake::new(), scale: 1.0, dark: true, dir, timings: vec![], gap_ms };
+        let mut b = Bench { gpu: &gpu, off, fake: Fake::new(), scale: 1.0, dark: true, dir, timings: vec![], gap_ms, scene: 0 };
         const N: usize = 300;
 
         // 0. Nothing visible: what playing costs.
@@ -657,6 +694,11 @@ float4 ps(VO i) : SV_Target {
             b.frame(&mut ui, t(0))?;
             b.measure(&mut ui, t(5000), "stats only", N)?;
             b.fake.stats_on = false;
+            b.fake.stopwatch = true;
+            let mut ui = Ui::new(&gpu.device)?;
+            b.frame(&mut ui, t(0))?;
+            b.measure(&mut ui, t(7777), "stopwatch only", N)?;
+            b.fake.stopwatch = false;
         }
         // 8. No signal.
         {
@@ -679,6 +721,59 @@ float4 ps(VO i) : SV_Target {
             b.measure(&mut ui, t(600), "settings sheet 1440p @125%", N)?;
             b.save("09_sheet_1440p_125.png")?;
             println!("text layouts cached: {}", ui.debug_text_cache_len());
+            // Bar alone at 1440p @125 % (the sheet closed, bar hovered).
+            ui.set_settings_open(false, t(700));
+            let (x, y) = center(ui.debug_bar_button_rect(4).unwrap());
+            ui.on_mouse_move(x, y, t(710));
+            b.run(&mut ui, t(710), t(1000))?;
+            b.measure(&mut ui, t(1000), "bar 1440p @125%", N)?;
+            b.save("16_bar_1440p_125.png")?;
+            b.off.resize(&gpu, &mut ui, 1920, 1080)?;
+            b.scale = 1.0;
+        }
+        // 11-15. Glass over a bright busy frame and over a dark scene.
+        for (scene, dark, name) in [(1, true, "11_bar_bright_dark.png"), (1, false, "12_bar_bright_light.png"), (2, true, "13_bar_darkscene_dark.png"), (2, false, "17_bar_darkscene_light.png")] {
+            b.scene = scene;
+            b.dark = dark;
+            let mut ui = Ui::new(&gpu.device)?;
+            ui.on_mouse_move(900.0, 500.0, t(0));
+            b.run(&mut ui, t(0), t(200))?;
+            let (x, y) = center(ui.debug_bar_button_rect(2).unwrap());
+            ui.on_mouse_move(x, y, t(210));
+            b.run(&mut ui, t(210), t(500))?;
+            if scene == 1 && dark {
+                b.measure(&mut ui, t(500), "bar (bright busy, dark)", N)?;
+            }
+            ui.toast("Screenshot saved", t(300));
+            b.run(&mut ui, t(500), t(700))?;
+            b.save(name)?;
+        }
+        for (scene, dark, name) in [(1, true, "14_sheet_bright_dark.png"), (1, false, "15_popup_bright_light.png")] {
+            b.scene = scene;
+            b.dark = dark;
+            let mut ui = Ui::new(&gpu.device)?;
+            ui.on_mouse_move(300.0, 300.0, t(0));
+            ui.set_settings_open(true, t(0));
+            b.run(&mut ui, t(0), t(400))?;
+            if !dark {
+                let (x, y) = center(ui.debug_control_rect(SettingId::Mode).unwrap());
+                ui.on_mouse_move(x, y, t(410));
+                ui.on_mouse_button(x, y, true, t(420));
+                ui.on_mouse_button(x, y, false, t(430));
+                b.run(&mut ui, t(430), t(700))?;
+            }
+            b.save(name)?;
+        }
+        b.scene = 0;
+        b.dark = true;
+        // 18. Spring: the bar 60 ms into its appearance (scaled, overshooting soon after).
+        {
+            b.scene = 1;
+            let mut ui = Ui::new(&gpu.device)?;
+            ui.on_mouse_move(900.0, 500.0, t(0));
+            b.run(&mut ui, t(0), t(64))?;
+            b.save("18_bar_spring_64ms.png")?;
+            b.scene = 0;
         }
 
         println!(
@@ -884,6 +979,7 @@ float4 ps(VO i) : SV_Target {
             ui.set_autohide_ms(fake.cfg.ui.autohide_ms);
             let start = Instant::now();
             let mut theme_override: Option<bool> = None;
+            let mut scene = 0u32;
             let mut saved = RECT::default();
             let mut fullscreen = false;
             let mut cpu = Vec::<f64>::new();
@@ -1002,6 +1098,7 @@ float4 ps(VO i) : SV_Target {
                                             now,
                                         );
                                     }
+                                    Key::Char('B') => scene = (scene + 1) % 3,
                                     Key::Char('N') => {
                                         fake.status = if fake.status.is_empty() { "No signal".into() } else { String::new() };
                                     }
@@ -1048,7 +1145,7 @@ float4 ps(VO i) : SV_Target {
                 }
                 let dark = theme_override.unwrap_or_else(system_dark_mode);
                 let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-                gpu.draw_video(rtv.as_ref().unwrap(), w, h, now as f32 / 1e9);
+                gpu.draw_video(rtv.as_ref().unwrap(), w, h, now as f32 / 1e9, scene);
                 let st = fake.state(now, w, h, scale, dark);
                 if let Some(ph) = phases.last_mut() {
                     ph.3 += 1;

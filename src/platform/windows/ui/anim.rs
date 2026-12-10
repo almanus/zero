@@ -15,6 +15,21 @@ pub fn ease_in_out(t: f32) -> f32 {
     if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
 }
 
+/// Under-damped spring from 0 to 1 as `p` runs 0..1 (250 ms): a slight (~8 %) overshoot,
+/// settled by the end (damping 0.62, 27 rad/s).
+#[inline]
+pub fn spring(p: f32) -> f32 {
+    if p >= 1.0 {
+        return 1.0;
+    }
+    const Z: f32 = 0.62;
+    const W: f32 = 27.0;
+    let t = p.max(0.0) * 0.25;
+    let wd = W * (1.0 - Z * Z).sqrt();
+    let e = (-Z * W * t).exp();
+    1.0 - e * ((wd * t).cos() + Z * W / wd * (wd * t).sin())
+}
+
 /// Linear progress of `now` through `[start, start + dur]`, clamped to 0..1.
 #[inline]
 pub fn progress(now: u64, start: u64, dur: u64) -> f32 {
@@ -71,6 +86,15 @@ mod tests {
         assert!(ease_out(0.5) > 0.5);
         assert_eq!(ease_in_out(0.0), 0.0);
         assert_eq!(ease_in_out(1.0), 1.0);
+    }
+
+    #[test]
+    fn spring_overshoots_slightly_and_settles() {
+        assert_eq!(spring(0.0), 0.0);
+        assert_eq!(spring(1.0), 1.0);
+        let peak = (0..=100).map(|i| spring(i as f32 / 100.0)).fold(0.0f32, f32::max);
+        assert!(peak > 1.02 && peak < 1.12, "peak {peak}");
+        assert!((spring(0.98) - 1.0).abs() < 0.03);
     }
 
     #[test]

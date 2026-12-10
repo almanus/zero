@@ -17,6 +17,7 @@
 mod anim;
 mod draw;
 mod gfx;
+mod glass;
 mod layout;
 mod state;
 mod theme;

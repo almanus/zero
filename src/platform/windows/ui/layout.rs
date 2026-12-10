@@ -92,7 +92,8 @@ pub trait Measure {
 // ---------------------------------------------------------------- bar
 
 pub const BAR_H: f32 = 44.0;
-pub const BAR_R: f32 = 14.0;
+/// A capsule (liquid glass bars are pills).
+pub const BAR_R: f32 = BAR_H * 0.5;
 pub const BAR_GAP: f32 = 20.0;
 pub const BAR_MAX_W: f32 = 620.0;
 pub const BTN: f32 = 32.0;
@@ -122,8 +123,8 @@ pub fn bar_layout(win_w: f32, win_h: f32, slide_y: f32) -> BarLayout {
         *b = Rect::new(bx, by, BTN, BTN);
         bx -= BTN + BTN_GAP;
     }
-    let dot = (x + 20.0, y + BAR_H * 0.5);
-    let lx = x + 34.0;
+    let dot = (x + 22.0, y + BAR_H * 0.5);
+    let lx = x + 36.0;
     let label = Rect::new(lx, y, (buttons[0].x - 12.0 - lx).max(0.0), BAR_H);
     BarLayout { rect, dot, label, buttons }
 }

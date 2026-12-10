@@ -1,7 +1,7 @@
 //! Input handling, visibility and animation state of the UI. No GPU objects in here, so the
 //! whole state machine is unit-testable; `draw` stores the layouts it rendered so hit tests
 //! always match what is on screen.
-use super::anim::{Fade, MS, ease_out, progress};
+use super::anim::{Fade, MS, ease_out, lerp, progress, spring};
 use super::layout::*;
 use crate::core::hotkeys::{Key, Mods};
 use crate::core::ui_model::{BarButton, SettingId, UiAction, Value};
@@ -20,6 +20,14 @@ pub const OVERRIDE_MS: u64 = 800;
 pub const SCROLL_STEP: f32 = 56.0;
 pub const SCROLL_TAU_MS: f32 = 70.0;
 pub const SCROLLBAR_MS: u64 = 900;
+/// Bar appear: scale BAR_SCALE_FROM -> 1 on a short spring.
+pub const SPRING_MS: u64 = 250;
+pub const BAR_SCALE_FROM: f32 = 0.96;
+/// Hover bubble behind a bar icon: grows in on a spring, fades out.
+pub const BUBBLE_IN_MS: u64 = 220;
+pub const BUBBLE_FADE_MS: u64 = 120;
+pub const BUBBLE_OUT_MS: u64 = 140;
+pub const BUBBLE_SCALE_FROM: f32 = 0.82;
 
 /// `on_key` must return `Some` to swallow a key, but closing a popup or scrolling has no
 /// `UiAction`. Only returned while the sheet is open, where re-opening it is a no-op.
@@ -97,6 +105,8 @@ pub struct UiState {
 
     pub hover: Hit,
     pub hover_since: u64,
+    /// Bar button the pointer just left (its bubble fades out) and when.
+    pub bubble_out: Option<(usize, u64)>,
     pub pressed: Hit,
     pub drag: Option<Drag>,
     pub popup: Option<Popup>,
@@ -145,6 +155,7 @@ impl UiState {
             last_scroll_ns: 0,
             hover: Hit::None,
             hover_since: 0,
+            bubble_out: None,
             pressed: Hit::None,
             drag: None,
             popup: None,
@@ -201,10 +212,49 @@ impl UiState {
 
     fn set_hover(&mut self, h: Hit, now: u64) {
         if h != self.hover {
+            if let Hit::BarButton(i) = self.hover {
+                self.bubble_out = Some((i, now));
+            }
             self.hover = h;
             self.hover_since = now;
             self.dirty = true;
         }
+    }
+
+    /// Bar scale: a spring from BAR_SCALE_FROM to 1 when it appears, shrinking back a little
+    /// while it fades out. Continuous when shown again mid-fade.
+    pub fn bar_scale(&self, now: u64) -> f32 {
+        if !self.bar_ever {
+            return BAR_SCALE_FROM;
+        }
+        let deadline = self.last_activity_ns.saturating_add(self.autohide_ns);
+        if !self.pinned() && now >= deadline {
+            return lerp(BAR_SCALE_FROM, 1.0, ease_out(self.bar_t(now)));
+        }
+        let from = lerp(BAR_SCALE_FROM, 1.0, ease_out(self.bar_t0));
+        from + (1.0 - from) * spring(progress(now, self.bar_show_ns, SPRING_MS * MS))
+    }
+
+    /// Hover bubbles to draw on the bar: (button, alpha, scale, pressed), the hovered one and
+    /// the one fading out.
+    pub fn bubbles(&self, now: u64) -> [Option<(usize, f32, f32, bool)>; 2] {
+        let mut out = [None, None];
+        if let Hit::BarButton(i) = self.hover {
+            let p = progress(now, self.hover_since, BUBBLE_IN_MS * MS);
+            let a = ease_out(progress(now, self.hover_since, BUBBLE_FADE_MS * MS));
+            out[0] = Some((i, a, lerp(BUBBLE_SCALE_FROM, 1.0, spring(p)), self.pressed == Hit::BarButton(i)));
+        } else if let Hit::BarButton(i) = self.pressed {
+            out[0] = Some((i, 1.0, 1.0, true));
+        }
+        if let Some((i, t)) = self.bubble_out
+            && Some(i) != out[0].map(|b| b.0)
+        {
+            let a = 1.0 - progress(now, t, BUBBLE_OUT_MS * MS);
+            if a > 0.0 {
+                out[1] = Some((i, a, 1.0, false));
+            }
+        }
+        out
     }
 
     pub fn toast_alpha(&self, now: u64) -> f32 {
@@ -247,7 +297,10 @@ impl UiState {
         let bt = self.bar_t(now);
         // Fading, or visible with the auto-hide timer running (so the hide happens on time
         // even when no video frames arrive).
-        if bt > 0.0 && (bt < 1.0 || !self.pinned()) {
+        if bt > 0.0 && (bt < 1.0 || !self.pinned() || now < self.bar_show_ns + SPRING_MS * MS) {
+            return true;
+        }
+        if bt > 0.0 && self.bubble_out.is_some_and(|(_, t)| now < t + BUBBLE_OUT_MS * MS) {
             return true;
         }
         if self.sheet_fade.animating(now) || self.toast_alpha(now) > 0.0 {
@@ -701,6 +754,29 @@ mod tests {
         assert_eq!(s.bar_t(T0 + 1700 * MS), 0.0);
         assert!(!s.cursor_visible(T0 + 1700 * MS));
         assert!(!s.wants_draw(T0 + 1700 * MS));
+    }
+
+    #[test]
+    fn bar_springs_in_and_bubbles_fade() {
+        let mut s = with_bar();
+        s.on_mouse_move(100.0, 100.0, T0);
+        assert!((s.bar_scale(T0) - BAR_SCALE_FROM).abs() < 1e-4);
+        let peak = (0..=50).map(|i| s.bar_scale(T0 + i * 5 * MS)).fold(0.0f32, f32::max);
+        assert!(peak > 1.0 && peak < 1.01, "slight overshoot, got {peak}");
+        assert_eq!(s.bar_scale(T0 + SPRING_MS * MS), 1.0);
+        // Visible but idle: still animating until the spring has settled.
+        let b = s.bar.buttons[2];
+        s.on_mouse_move(b.cx(), b.cy(), T0 + 200 * MS);
+        assert!(s.is_animating(T0 + 240 * MS));
+        let [hov, _] = s.bubbles(T0 + 200 * MS + BUBBLE_IN_MS * MS);
+        assert_eq!(hov.map(|h| (h.0, h.1, h.2)), Some((2, 1.0, 1.0)));
+        s.on_mouse_move(b.cx(), b.cy() - 300.0, T0 + 600 * MS);
+        let [hov, out] = s.bubbles(T0 + 600 * MS);
+        assert!(hov.is_none() && out.is_some_and(|o| o.0 == 2 && o.1 > 0.99));
+        assert!(s.bubbles(T0 + 600 * MS + BUBBLE_OUT_MS * MS)[1].is_none());
+        // Hiding shrinks it back a little.
+        let late = T0 + 600 * MS + s.autohide_ns + 90 * MS;
+        assert!(s.bar_scale(late) < 1.0 && s.bar_scale(late) > BAR_SCALE_FROM);
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! Direct2D / DirectWrite resources and drawing primitives. Everything is created once in
 //! `Gfx::new`; per frame only cached text layouts (rarely) and nothing else is allocated.
+//! Liquid glass surfaces (see `glass`) are drawn in device pixels; their displacement maps,
+//! lighting atlases and drop shadows are rebuilt only when size, DPI or look change.
+use super::glass::{self, Bend, Chain, Kind, Patch, ShadowLayer, canonical, mat_scale_about};
 use super::layout::{FONT_COUNT, Font, Measure, Rect};
-use super::theme::Color;
+use super::theme::{Color, Look, LookBend};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -12,12 +15,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface, IDXGISwapChain1};
 use windows::core::{BOOL, HSTRING, Interface, Result, w};
 
-/// Blur strength (Gaussian standard deviation, DIPs) of the frosted materials.
-pub const BAR_SIGMA: f32 = 18.0;
-pub const SHEET_SIGMA: f32 = 28.0;
-/// Colour boost applied to the blurred video (Apple's materials are slightly vibrant).
-const SATURATION: f32 = 1.5;
 const MAX_H: f32 = 4096.0;
+/// Colour split of clear glass (reference: 0.2 x dispersion 0.6).
+const SPLIT: f32 = 0.12;
 
 /// `windows_numerics::Vector2` without a direct dependency on that crate: the target type is
 /// inferred at the call site and has the same `repr(C)` layout as `[f32; 2]`.
@@ -50,18 +50,37 @@ fn rrect(r: Rect, rad: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: rectf(r), radiusX: rad, radiusY: rad }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Blur {
-    Bar,
-    Sheet,
-}
-
 /// Offscreen layers whose content is re-rendered only when its key changes.
 pub const LAYER_SHEET: usize = 0;
 pub const LAYER_STATS: usize = 1;
 pub const LAYER_CLOCK: usize = 2;
 pub const LAYER_BAR: usize = 3;
-const LAYER_COUNT: usize = 4;
+/// Soft shadow of `LAYER_BAR` (rebuilt with it).
+pub const LAYER_BAR_HALO: usize = 4;
+const LAYER_COUNT: usize = 5;
+
+/// Glass surfaces: each has its own effect chain and cached map, lighting atlas and shadow.
+pub const SURF_BAR: usize = 0;
+pub const SURF_TOAST: usize = 1;
+pub const SURF_TIP: usize = 2;
+pub const SURF_SHEET: usize = 3;
+pub const SURF_POPUP: usize = 4;
+pub const SURF_STATS: usize = 5;
+pub const SURF_CLOCK: usize = 6;
+/// Hover bubbles behind the bar's icons (all the same size: one atlas).
+pub const SURF_BUBBLE: usize = 7;
+/// (kind, colour split) per surface. The split only shows on the bar's long rims; on the small
+/// toast and tooltip it is left out (four fewer effects each).
+/// The stats and stopwatch panels stay on while playing / measuring: static glass (tint and a
+/// cached lighting atlas, no live backdrop), so they cost no effect work per frame.
+const SURF_KINDS: [Option<(Kind, f32)>; 8] = [Some((Kind::Clear, SPLIT)), Some((Kind::Clear, 0.0)), Some((Kind::Clear, 0.0)), Some((Kind::Card, 0.0)), Some((Kind::Card, 0.0)), None, None, None];
+
+#[derive(Default)]
+struct Surface {
+    chain: Option<Chain>,
+    atlas: Option<Patch>,
+    shadow: Option<Patch>,
+}
 
 #[derive(Default)]
 struct Layer {
@@ -129,9 +148,10 @@ pub struct Gfx {
     pub families: [String; 4],
     brush: ID2D1SolidColorBrush,
     border: ID2D1Effect,
-    _blurs: [ID2D1Effect; 2],
-    _sats: [ID2D1Effect; 2],
-    blur_brushes: [ID2D1ImageBrush; 2],
+    surfs: Vec<Surface>,
+    f16_maps: bool,
+    shadow_fx: ID2D1Effect,
+    halo_fx: ID2D1Effect,
     snapshot: Option<ID2D1Bitmap1>,
     snapshot_key: (u32, u32, u32),
     target: Option<ID2D1Bitmap1>,
@@ -201,46 +221,6 @@ const ALL_FONTS: [Font; FONT_COUNT] = [
     Font::Tiny,
 ];
 
-fn set_f32(e: &ID2D1Effect, idx: u32, v: f32) -> Result<()> {
-    unsafe { e.SetValue(idx, D2D1_PROPERTY_TYPE_FLOAT, &v.to_le_bytes()) }
-}
-fn set_enum(e: &ID2D1Effect, idx: u32, v: u32) -> Result<()> {
-    unsafe { e.SetValue(idx, D2D1_PROPERTY_TYPE_ENUM, &v.to_le_bytes()) }
-}
-
-fn saturation_matrix(s: f32) -> [u8; 80] {
-    let (lr, lg, lb) = (0.2126f32, 0.7152f32, 0.0722f32);
-    let i = 1.0 - s;
-    // Row-major 5x4: rows are input R, G, B, A, offset; columns output R, G, B, A.
-    let m: [f32; 20] = [
-        lr * i + s,
-        lr * i,
-        lr * i,
-        0.0,
-        lg * i,
-        lg * i + s,
-        lg * i,
-        0.0,
-        lb * i,
-        lb * i,
-        lb * i + s,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-    ];
-    let mut out = [0u8; 80];
-    for (k, v) in m.iter().enumerate() {
-        out[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
 impl Gfx {
     pub fn new(device: &ID3D11Device) -> Result<Gfx> {
         unsafe {
@@ -282,37 +262,23 @@ impl Gfx {
 
             let brush = ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
 
-            // snapshot -> border(clamp) -> gaussian blur -> colour matrix (saturation) -> image brush
+            // Captured back buffer -> border (clamp) -> one effect chain per glass surface.
             let border = ctx.CreateEffect(&CLSID_D2D1Border)?;
-            set_enum(&border, D2D1_BORDER_PROP_EDGE_MODE_X.0 as u32, D2D1_BORDER_EDGE_MODE_CLAMP.0 as u32)?;
-            set_enum(&border, D2D1_BORDER_PROP_EDGE_MODE_Y.0 as u32, D2D1_BORDER_EDGE_MODE_CLAMP.0 as u32)?;
+            glass::set_enum(&border, D2D1_BORDER_PROP_EDGE_MODE_X.0 as u32, D2D1_BORDER_EDGE_MODE_CLAMP.0 as u32)?;
+            glass::set_enum(&border, D2D1_BORDER_PROP_EDGE_MODE_Y.0 as u32, D2D1_BORDER_EDGE_MODE_CLAMP.0 as u32)?;
             let border_out = border.GetOutput()?;
-            let sat_m = saturation_matrix(SATURATION);
-            let mut blurs = Vec::new();
-            let mut sats = Vec::new();
-            let mut brushes = Vec::new();
-            for sigma in [BAR_SIGMA, SHEET_SIGMA] {
-                let blur = ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-                set_f32(&blur, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, sigma)?;
-                set_enum(&blur, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32)?;
-                set_enum(&blur, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_BORDER_MODE_HARD.0 as u32)?;
-                blur.SetInput(0, &border_out, true);
-                let sat = ctx.CreateEffect(&CLSID_D2D1ColorMatrix)?;
-                sat.SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32, D2D1_PROPERTY_TYPE_MATRIX_5X4, &sat_m)?;
-                sat.SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes())?;
-                sat.SetInput(0, &blur.GetOutput()?, true);
-                let props = D2D1_IMAGE_BRUSH_PROPERTIES {
-                    sourceRectangle: D2D_RECT_F { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 },
-                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            let f16_maps = ctx.IsDxgiFormatSupported(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT).as_bool();
+            let mut surfs = Vec::with_capacity(SURF_KINDS.len());
+            for k in SURF_KINDS {
+                let chain = match k {
+                    Some((k, split)) => Some(Chain::new(&ctx, &border_out, k, 1.5, split, f16_maps)?),
+                    None => None,
                 };
-                let ib = ctx.CreateImageBrush(&sat.GetOutput()?, &props, None)?;
-                blurs.push(blur);
-                sats.push(sat);
-                brushes.push(ib);
+                surfs.push(Surface { chain, atlas: None, shadow: None });
             }
-            let to2 = |v: Vec<ID2D1Effect>| -> [ID2D1Effect; 2] { [v[0].clone(), v[1].clone()] };
+            let shadow_fx = ctx.CreateEffect(&CLSID_D2D1Shadow)?;
+            glass::set_enum(&shadow_fx, D2D1_SHADOW_PROP_OPTIMIZATION.0 as u32, D2D1_SHADOW_OPTIMIZATION_QUALITY.0 as u32)?;
+            let halo_fx = ctx.CreateEffect(&CLSID_D2D1Shadow)?;
             Ok(Gfx {
                 _factory: factory,
                 _device: d2d_device,
@@ -322,9 +288,10 @@ impl Gfx {
                 families,
                 brush,
                 border,
-                _blurs: to2(blurs),
-                _sats: to2(sats),
-                blur_brushes: [brushes[0].clone(), brushes[1].clone()],
+                surfs,
+                f16_maps,
+                shadow_fx,
+                halo_fx,
                 snapshot: None,
                 snapshot_key: (0, 0, 0),
                 target: None,
@@ -373,10 +340,11 @@ impl Gfx {
         Ok(self.target_size)
     }
 
-    /// Full-size bitmap the video under the materials is copied into before blurring.
+    /// Full-size bitmap the video under the glass is copied into (device pixels: 96 dpi, the
+    /// glass is drawn with the context at 96 dpi too).
     fn ensure_snapshot(&mut self) -> Result<()> {
         let (w, h) = self.target_size;
-        let dpi = 96.0 * self.px;
+        let dpi = 96.0f32;
         let key = (w, h, dpi.to_bits());
         if self.snapshot.is_some() && self.snapshot_key == key {
             return Ok(());
@@ -482,16 +450,6 @@ impl Gfx {
         unsafe { self.ctx.FillRoundedRectangle(&rrect(r, rad), &self.brush) };
     }
 
-    /// 1-device-pixel border drawn just inside `r`.
-    pub fn stroke_rrect(&self, r: Rect, rad: f32, c: Color) {
-        if c.a <= 0.0 || r.is_empty() {
-            return;
-        }
-        let hw = self.hairline() * 0.5;
-        self.color(c);
-        unsafe { self.ctx.DrawRoundedRectangle(&rrect(r.inflate(-hw, -hw), (rad - hw).max(0.0)), &self.brush, self.hairline(), None) };
-    }
-
     pub fn fill_circle(&self, cx: f32, cy: f32, rad: f32, c: Color) {
         if c.a <= 0.0 {
             return;
@@ -508,42 +466,157 @@ impl Gfx {
         self.fill_rect(Rect::new(x0, y, x1 - x0, 1.0 / s), c);
     }
 
-    /// Soft drop shadow imitation: a few expanding translucent rounded rects.
-    pub fn shadow(&self, r: Rect, rad: f32, strength: f32) {
-        if strength <= 0.0 {
-            return;
-        }
-        const N: usize = 4;
-        for i in (1..=N).rev() {
-            let d = i as f32 * 4.5;
-            let rr = r.inflate(d, d).offset(0.0, d * 0.45);
-            self.fill_rrect(rr, rad + d, super::theme::BLACK.mul_a(strength / N as f32 * 0.55));
+    /// Execute the drawing recorded so far (before re-capturing a region that was drawn over).
+    pub fn flush(&self) {
+        unsafe {
+            let _ = self.ctx.Flush(None, None);
         }
     }
 
-    /// Frosted material: blurred, slightly saturated video under `r`, tint and hairline border.
-    pub fn material(&self, which: Blur, r: Rect, rad: f32, tint: Color, border: Color, alpha: f32) {
-        if alpha <= 0.0 {
+    /// Px rect of a DIP rect (glass is drawn in device pixels).
+    fn to_px(&self, r: Rect) -> Rect {
+        let k = self.px;
+        let x0 = (r.x * k).round();
+        let y0 = (r.y * k).round();
+        Rect::new(x0, y0, ((r.right() * k).round() - x0).max(1.0), ((r.bottom() * k).round() - y0).max(1.0))
+    }
+
+    /// Liquid glass surface `slot` over `r` (DIPs, corner radius `rad`), at `alpha`, scaled by
+    /// `scale` about its centre (spring). Shadow, bent/frosted/vivid backdrop, tint, light.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glass(&mut self, slot: usize, r: Rect, rad: f32, alpha: f32, scale: f32, look: &Look) {
+        if alpha <= 0.0 || r.is_empty() || slot >= self.surfs.len() {
             return;
         }
-        let rr = rrect(r, rad);
-        let mut tint = tint;
-        if self.snapshot.is_some() {
-            let b = &self.blur_brushes[which as usize];
-            unsafe {
-                // An image brush maps the top-left of its source rectangle to the brush-space
-                // origin, so translate it back to where that region sits on screen.
-                let sr = r.inflate(2.0, 2.0);
-                b.SetSourceRectangle(&rectf(sr));
-                b.SetTransform(&m3x2([1.0, 0.0, 0.0, 1.0, sr.x, sr.y]));
-                b.SetOpacity(alpha);
-                self.ctx.FillRoundedRectangle(&rr, b);
+        let k = self.px;
+        let rp = self.to_px(r);
+        let radp = (rad * k).min(rp.w * 0.5).min(rp.h * 0.5).max(0.0);
+        let short = rp.w.min(rp.h);
+        unsafe { self.ctx.SetDpi(96.0, 96.0) };
+        self.reset_transform();
+
+        // Drop shadow: a nine-patch rendered once per size (the D2D Shadow effect, shape cut out).
+        let layers = look.shadow.map(|l| ShadowLayer { dy: l.dy * k, sigma: l.sigma * k, alpha: l.alpha });
+        if layers.iter().any(|l| l.alpha > 0.0) {
+            let reach = layers.iter().map(|l| 3.0 * l.sigma + l.dy.abs()).fold(0.0f32, f32::max);
+            let c = radp + reach + 1.0;
+            let (w0, h0) = (canonical(rp.w, c), canonical(rp.h, c));
+            let mut h = Hasher::default();
+            for v in [w0, h0, radp] {
+                h.f32(v);
+            }
+            for l in &layers {
+                for v in [l.dy, l.sigma, l.alpha] {
+                    h.f32(v);
+                }
+            }
+            let key = h.finish();
+            if self.surfs[slot].shadow.as_ref().map(|p| p.key) != Some(key) {
+                self.surfs[slot].shadow = glass::shadow_patch(&self.ctx, &self.shadow_fx, &self.brush, w0, h0, radp, &layers, key).ok();
+                if let Some(t) = &self.target {
+                    unsafe { self.ctx.SetTarget(t) };
+                }
             }
         } else {
-            tint.a = tint.a.max(0.9);
+            self.surfs[slot].shadow = None;
         }
-        self.fill_rrect(r, rad, tint.mul_a(alpha));
-        self.stroke_rrect(r, rad, border.mul_a(alpha));
+
+        // Lighting atlas: a nine-patch of the canonical shape, built on the CPU once per size.
+        let l = look.light;
+        let bevel = (look.bevel * short).max(2.0);
+        let deep = if l.inner > 0.0 { 0.97 * bevel } else { 0.0 }.max(if l.caustic > 0.0 { 0.35 * bevel } else { 0.0 }).max(4.0 + l.line_w * k + 1.8 * k);
+        let c = radp.max(deep) + 2.0;
+        let w0 = canonical(rp.w, c);
+        // The top reflection varies over the whole height: no vertical stretching then.
+        let h0 = if l.top > 0.0 { rp.h } else { canonical(rp.h, c) };
+        let mut h = Hasher::default();
+        for v in [w0, h0, radp, k, bevel, l.inner, l.rim, l.shine, l.top, l.caustic, l.line, l.line_w, l.outline] {
+            h.f32(v);
+        }
+        let key = h.finish();
+        if self.surfs[slot].atlas.as_ref().map(|p| p.key) != Some(key) {
+            let a = glass::build_atlas(w0, h0, radp, k, bevel, &l, 2);
+            self.surfs[slot].atlas = glass::atlas_patch(&self.ctx, &a, w0, h0, key).ok();
+        }
+
+        let world = if (scale - 1.0).abs() > 1e-4 { mat_scale_about(scale, rp.cx(), rp.cy()) } else { [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
+        self.transform(world);
+        unsafe { self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED) };
+        if let Some(p) = &self.surfs[slot].shadow {
+            glass::draw_patch(&self.ctx, p, rp, alpha);
+        }
+        unsafe { self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+
+        // Backdrop: bent, frosted and vivid video; then the tint.
+        let mut drawn = false;
+        if look.backdrop && self.snapshot.is_some() {
+            let (tw, th) = self.target_size;
+            let bend = match look.bend {
+                LookBend::None => Bend::None,
+                LookBend::Bezel { refraction } => {
+                    let bevel = (0.3 * short).min(36.0 * k);
+                    Bend::Bezel { bevel, pull: refraction * 0.5 * bevel }
+                }
+                LookBend::Radial { frac, depth, curve } => Bend::Radial { x: frac * tw as f32, y: frac * th as f32, band: depth * short * 0.5, curve },
+            };
+            let margin = (3.0 * look.blur * k).ceil() as u32 + 4;
+            let mut h = Hasher::default();
+            for v in [rp.w, rp.h, radp, margin as f32] {
+                h.f32(v);
+            }
+            match bend {
+                Bend::None => h.u64(0),
+                Bend::Bezel { bevel, pull } => {
+                    h.u64(1);
+                    h.f32(bevel);
+                    h.f32(pull);
+                }
+                Bend::Radial { x, y, band, curve } => {
+                    h.u64(2);
+                    for v in [x, y, band, curve] {
+                        h.f32(v);
+                    }
+                }
+            }
+            h.u64(self.f16_maps as u64);
+            let key = h.finish();
+            let f16 = self.f16_maps;
+            if let Some(ch) = self.surfs[slot].chain.as_mut() {
+                let ok = ch.ensure_map(&self.ctx, f16, rp.w, rp.h, radp, bend, margin, key);
+                if ok {
+                    ch.set_saturation(look.saturation);
+                    if let Some((a0, a1)) = look.adapt {
+                        ch.set_adapt(look.tint, a0, a1, look.adapt_blur * k);
+                    }
+                    ch.fill(&self.ctx, rp, radp, alpha, look.blur * k, world);
+                    drawn = true;
+                }
+            }
+            if drawn && look.adapt.is_none() {
+                self.fill_rrect(rp, radp, look.tint.mul_a(alpha));
+            }
+        }
+        if !drawn {
+            // No backdrop (by design, or the capture failed): the tint alone, denser for glass.
+            let mut t = look.tint;
+            if let Some((a0, a1)) = look.adapt {
+                t.a = a0.max(a1);
+            }
+            if look.backdrop {
+                t.a = t.a.max(0.9);
+            }
+            self.fill_rrect(rp, radp, t.mul_a(alpha));
+        }
+
+        unsafe { self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED) };
+        if let Some(p) = &self.surfs[slot].atlas {
+            glass::draw_patch(&self.ctx, p, rp, alpha);
+        }
+        unsafe {
+            self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.ctx.SetDpi(96.0 * k, 96.0 * k);
+        }
+        self.reset_transform();
     }
 
     pub fn clip(&self, r: Rect) {
@@ -713,13 +786,73 @@ impl Gfx {
 
     /// Composite cached layer `i` at the position given to the last `layer_begin`.
     pub fn layer_draw(&self, i: usize, alpha: f32) {
+        self.layer_draw_scaled(i, alpha, 1.0, (0.0, 0.0));
+    }
+
+    /// `layer_draw` scaled by `scale` about `c` (DIPs), for spring animations.
+    pub fn layer_draw_scaled(&self, i: usize, alpha: f32, scale: f32, c: (f32, f32)) {
         let l = &self.layers[i];
         let Some(b) = &l.bmp else { return };
         if alpha <= 0.0 {
             return;
         }
         let r = Rect::new(l.origin.0, l.origin.1, l.size.0 as f32 / self.px, l.size.1 as f32 / self.px);
-        unsafe { self.ctx.DrawBitmap(b, Some(&rectf(r)), alpha.min(1.0), D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) };
+        let scaled = (scale - 1.0).abs() > 1e-4;
+        if scaled {
+            self.transform(mat_scale_about(scale, c.0, c.1));
+        }
+        let mode = if scaled { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+        unsafe { self.ctx.DrawBitmap(b, Some(&rectf(r)), alpha.min(1.0), mode, None, None) };
+        if scaled {
+            self.reset_transform();
+        }
+    }
+
+    /// Render a soft shadow of layer `src` (as last rendered) into layer `dst`: a halo that keeps
+    /// text and icons legible over bright video. Call right after `layer_end` of `src`.
+    pub fn layer_halo(&mut self, src: usize, dst: usize, sigma: f32, c: Color) {
+        let Some(sb) = self.layers[src].bmp.clone() else { return };
+        let (size, dpi_bits, origin) = (self.layers[src].size, self.layers[src].dpi_bits, self.layers[src].origin);
+        let d = &mut self.layers[dst];
+        d.origin = origin;
+        if d.bmp.is_none() || d.size != size || d.dpi_bits != dpi_bits {
+            d.bmp = None;
+            let dpi = f32::from_bits(dpi_bits);
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: ManuallyDrop::new(None),
+            };
+            match unsafe { self.ctx.CreateBitmap(D2D_SIZE_U { width: size.0, height: size.1 }, None, 0, &props) } {
+                Ok(b) => {
+                    d.bmp = Some(b);
+                    d.size = size;
+                    d.dpi_bits = dpi_bits;
+                }
+                Err(_) => return,
+            }
+        }
+        let db = d.bmp.clone().unwrap();
+        unsafe {
+            self.ctx.SetTarget(&db);
+            self.ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            self.reset_transform();
+            self.halo_fx.SetInput(0, &sb, true);
+            let _ = glass::set_f32(&self.halo_fx, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32, sigma);
+            let col = [c.r, c.g, c.b, c.a];
+            let mut bytes = [0u8; 16];
+            for (k, v) in col.iter().enumerate() {
+                bytes[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let _ = self.halo_fx.SetValue(D2D1_SHADOW_PROP_COLOR.0 as u32, D2D1_PROPERTY_TYPE_VECTOR4, &bytes);
+            if let Ok(out) = self.halo_fx.GetOutput() {
+                self.ctx.DrawImage(&out, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            }
+            self.halo_fx.SetInput(0, None::<&ID2D1Image>, false);
+        }
+        self.layer_end();
     }
 
     pub fn font_family(&self, i: usize) -> &str {

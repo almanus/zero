@@ -3,10 +3,11 @@
 //!
 //! Cost control: the settings sheet content, the stats panel and the static part of the
 //! stopwatch are rendered into cached offscreen layers that are only redrawn when their
-//! content key changes; a frame with nothing changing just composites them.
+//! content key changes; a frame with nothing changing just composites them. Every glass
+//! surface is drawn first (backdrop, tint, light), its text after it, never through the bend.
 use super::UiFrameState;
 use super::anim::{MS, ease_in_out, ease_out, lerp, progress};
-use super::gfx::{BAR_SIGMA, Blur, Gfx, Hasher, LAYER_BAR, LAYER_CLOCK, LAYER_SHEET, LAYER_STATS, SHEET_SIGMA};
+use super::gfx::{Gfx, Hasher, LAYER_BAR, LAYER_BAR_HALO, LAYER_CLOCK, LAYER_SHEET, LAYER_STATS, SURF_BAR, SURF_BUBBLE, SURF_CLOCK, SURF_POPUP, SURF_SHEET, SURF_STATS, SURF_TIP, SURF_TOAST};
 use super::layout::*;
 use super::state::*;
 use super::theme::{BLACK, Theme, WHITE, rgb, theme};
@@ -54,31 +55,43 @@ pub fn frame(g: &mut Gfx, s: &mut UiState, st: &UiFrameState, sbuf: &mut String,
         s.popup = None;
     }
 
-    // ---- copy the video under the materials before anything is drawn on top of it
+    // ---- geometry of the other glass surfaces, then copy the video under every one of them
+    // before anything is drawn on top of it
+    let tip = if bar_a > 0.0 { s.tooltip(now).map(|(i, ta)| (i, tooltip_rect(g, s, st, i, win), ta * bar_a)) } else { None };
+    let toast = toast_geom(g, s, win, now);
+    let stats = st.stats.map(|sn| stats_geom(g, sn, st.stats_lines, vr, sbuf, sbuf2));
     if bar_a > 0.0 {
-        g.capture(s.bar.rect, BAR_SIGMA * 3.0);
+        g.capture(s.bar.rect, th.bar.margin());
     }
     if sheet_t > 0.0 {
-        g.capture(s.sheet.rect, SHEET_SIGMA * 3.0);
+        g.capture(s.sheet.rect, th.sheet.margin());
+    }
+    if let Some((_, r, _)) = tip {
+        g.capture(r, th.toast.margin());
+    }
+    if let Some((r, _)) = toast {
+        g.capture(r, th.toast.margin());
     }
 
-    if let Some(sn) = st.stats {
-        draw_stats(g, th, sn, st.stats_lines, vr, sbuf, sbuf2);
+    if let Some(sg) = &stats {
+        draw_stats(g, th, sg, sbuf, sbuf2);
     }
     if st.stopwatch {
-        draw_stopwatch(g, s, vr, win, now);
+        draw_stopwatch(g, s, th, vr, win, now);
     }
     if bar_a > 0.0 {
-        draw_bar(g, s, st, th, bar_a);
-        if let Some((i, ta)) = s.tooltip(now) {
-            draw_tooltip(g, s, st, th, i, ta * bar_a, win);
+        draw_bar(g, s, st, th, bar_a, now);
+        if let Some((i, r, ta)) = tip {
+            draw_tooltip(g, st, th, i, r, ta);
         }
     }
     if sheet_t > 0.0 && s.sheet.valid {
         draw_sheet(g, s, st, th, sheet_a, now, win, sbuf);
         draw_popup(g, s, st, th, sheet_a, now);
     }
-    draw_toast(g, s, th, win, now);
+    if let Some((r, a)) = toast {
+        draw_toast(g, s, th, r, a);
+    }
 }
 
 fn layout_popup(g: &mut Gfx, s: &mut UiState, st: &UiFrameState) {
@@ -109,28 +122,35 @@ fn layout_popup(g: &mut Gfx, s: &mut UiState, st: &UiFrameState) {
 
 // ------------------------------------------------------------------ bar
 
-fn draw_bar(g: &mut Gfx, s: &UiState, st: &UiFrameState, th: &Theme, a: f32) {
+fn draw_bar(g: &mut Gfx, s: &UiState, st: &UiFrameState, th: &Theme, a: f32, now: u64) {
     let b = s.bar;
     let r = g.snap(b.rect);
-    g.material(Blur::Bar, r, BAR_R, th.bar_tint, th.hairline, a);
+    let scale = s.bar_scale(now);
+    let c = (r.cx(), r.cy());
+    g.glass(SURF_BAR, r, BAR_R, a, scale, &th.bar);
+    // Hover bubbles: small glass drops behind the icons, springing in, fading out.
+    for (i, ba, bs, pressed) in s.bubbles(now).into_iter().flatten() {
+        let br = b.buttons[i];
+        // Follow the bar's own scale about its centre; keep the size (one cached atlas).
+        let (bx, by) = (c.0 + (br.cx() - c.0) * scale, c.1 + (br.cy() - c.1) * scale);
+        let br = g.snap(Rect::new(bx - br.w * 0.5, by - br.h * 0.5, br.w, br.h));
+        let mut look = th.bubble;
+        if pressed {
+            look.tint = th.pill_pressed;
+        }
+        g.glass(SURF_BUBBLE, br, br.w * 0.5, a * ba, scale * bs, &look);
+    }
     let ok = st.status.is_empty();
     let label = if ok { st.mode_label } else { st.status };
     let mut key = Hasher::default();
     key.str(label);
-    key.u64(hit_code(s.hover) ^ hit_code(s.pressed).rotate_left(29));
     key.u64((st.dark as u64) | (ok as u64) << 1 | (st.muted as u64) << 2 | (st.stats.is_some() as u64) << 3 | (st.stopwatch as u64) << 4 | (st.fullscreen as u64) << 5 | (s.sheet_open as u64) << 6);
     key.f32(r.w);
-    // Label, dot and icons only change on hover/state changes: cache them, blit per frame.
+    // Label, dot and icons only change with the state: cache them (and their soft halo), blit per frame.
     if g.layer_begin(LAYER_BAR, r, key.finish()) {
         g.fill_circle(b.dot.0, b.dot.1, 4.0, if ok { th.dot_ok } else { th.amber });
         g.text_vc(Font::Body, label, b.label.x, b.label.cy(), b.label.w, th.text);
         for (i, btn) in BarButton::ALL.iter().enumerate() {
-            let br = b.buttons[i];
-            if s.pressed == Hit::BarButton(i) {
-                g.fill_rrect(br, 8.0, th.pressed);
-            } else if s.hover == Hit::BarButton(i) {
-                g.fill_rrect(br, 8.0, th.hover);
-            }
             let (glyph, active) = match btn {
                 BarButton::Mute => (if st.muted { G_MUTE } else { G_VOLUME }, false),
                 BarButton::Stats => (G_STATS, st.stats.is_some()),
@@ -138,11 +158,13 @@ fn draw_bar(g: &mut Gfx, s: &UiState, st: &UiFrameState, th: &Theme, a: f32) {
                 BarButton::Fullscreen => (if st.fullscreen { G_WINDOW } else { G_FULLSCREEN }, false),
                 BarButton::Settings => (G_SETTINGS, s.sheet_open),
             };
-            g.text_in(Font::Icon, glyph, br, if active { th.accent } else { th.text });
+            g.text_in(Font::Icon, glyph, b.buttons[i], if active { th.accent } else { th.text });
         }
         g.layer_end();
+        g.layer_halo(LAYER_BAR, LAYER_BAR_HALO, 2.5, th.halo);
     }
-    g.layer_draw(LAYER_BAR, a);
+    g.layer_draw_scaled(LAYER_BAR_HALO, a, scale, c);
+    g.layer_draw_scaled(LAYER_BAR, a, scale, c);
 }
 
 fn tooltip_text(b: BarButton, st: &UiFrameState) -> &'static str {
@@ -158,16 +180,19 @@ fn tooltip_text(b: BarButton, st: &UiFrameState) -> &'static str {
     }
 }
 
-fn draw_tooltip(g: &mut Gfx, s: &UiState, st: &UiFrameState, th: &Theme, i: usize, a: f32, win: (f32, f32)) {
+fn tooltip_rect(g: &mut Gfx, s: &UiState, st: &UiFrameState, i: usize, win: (f32, f32)) -> Rect {
     let text = tooltip_text(BarButton::ALL[i], st);
     let (tw, _) = g.measure(Font::Small, text, 300.0);
-    let w = (tw + 20.0).ceil();
-    let h = 26.0;
+    let w = (tw + 24.0).ceil();
+    let h = 28.0;
     let b = s.bar.buttons[i];
     let x = (b.cx() - w * 0.5).clamp(8.0, (win.0 - 8.0 - w).max(8.0));
-    let r = g.snap(Rect::new(x, s.bar.rect.y - 8.0 - h, w, h));
-    g.fill_rrect(r, 7.0, th.toast_bg.mul_a(a));
-    g.stroke_rrect(r, 7.0, th.hairline.mul_a(a));
+    g.snap(Rect::new(x, s.bar.rect.y - 10.0 - h, w, h))
+}
+
+fn draw_tooltip(g: &mut Gfx, st: &UiFrameState, th: &Theme, i: usize, r: Rect, a: f32) {
+    let text = tooltip_text(BarButton::ALL[i], st);
+    g.glass(SURF_TIP, r, r.h * 0.5, a, 1.0, &th.toast);
     g.text_in(Font::Small, text, r, th.text.mul_a(a));
 }
 
@@ -252,8 +277,7 @@ fn draw_sheet(g: &mut Gfx, s: &UiState, st: &UiFrameState, th: &Theme, a: f32, n
     let lay = &s.sheet;
     let rect = lay.rect;
     g.fill_rect(Rect::new(0.0, 0.0, win.0, win.1), th.dim.mul_a(a));
-    g.shadow(rect, SHEET_R, th.shadow * a);
-    g.material(Blur::Sheet, rect, SHEET_R, th.sheet_tint, th.hairline, a);
+    g.glass(SURF_SHEET, rect, SHEET_R, a, 1.0, &th.sheet);
     if g.layer_begin(LAYER_SHEET, rect, sheet_key(s, st, now)) {
         sheet_content(g, s, st, th, now, sbuf);
         g.layer_end();
@@ -438,9 +462,10 @@ fn draw_popup(g: &mut Gfx, s: &UiState, st: &UiFrameState, th: &Theme, sheet_a: 
     let Some(Row { control: Control::Choice { options, .. }, .. }) = st.sections.get(p.sec).and_then(|x| x.rows.get(p.row)) else { return };
     let a = sheet_a * ease_out(progress(now, p.open_ns, POPUP_MS * MS));
     let r = l.rect;
-    g.shadow(r, POP_R, th.shadow * a * 0.8);
-    g.fill_rrect(r, POP_R, th.popup_bg.mul_a(a));
-    g.stroke_rrect(r, POP_R, th.hairline.mul_a(a));
+    // The popup's glass bends the sheet under it: copy that region again once the sheet is drawn.
+    g.flush();
+    g.capture(r, th.popup.margin());
+    g.glass(SURF_POPUP, r, POP_R, a, 1.0, &th.popup);
     g.clip(g.snap(r.inflate(-1.0, -2.0)));
     let first = (p.scroll / ITEM_H).floor().max(0.0) as usize;
     let last = (((p.scroll + r.h) / ITEM_H).ceil() as usize + 1).min(l.n).min(options.len());
@@ -448,7 +473,7 @@ fn draw_popup(g: &mut Gfx, s: &UiState, st: &UiFrameState, th: &Theme, sheet_a: 
         let ir = l.item_rect(k, p.scroll);
         let hl = p.highlight == Some(k);
         if hl {
-            g.fill_rrect(ir, 6.0, th.accent.mul_a(a));
+            g.fill_rrect(ir, 6.0, th.popup_hl.mul_a(a));
         }
         let tc = if hl { WHITE } else { th.text };
         if p.selected == Some(k) {
@@ -481,7 +506,16 @@ fn stats_values(buf: &mut String, s: &StatsSnapshot) {
     let _ = write!(buf, "{} / {}", s.dropped_total, s.late_total);
 }
 
-fn draw_stats(g: &mut Gfx, th: &Theme, sn: &StatsSnapshot, lines: &[String], vr: Rect, vals: &mut String, extra: &mut String) {
+pub struct StatsGeom {
+    r: Rect,
+    lw: f32,
+    lh: f32,
+    vh: f32,
+    eh: f32,
+}
+
+/// Format the values into `vals` / `extra` and size the panel.
+fn stats_geom(g: &mut Gfx, sn: &StatsSnapshot, lines: &[String], vr: Rect, vals: &mut String, extra: &mut String) -> StatsGeom {
     stats_values(vals, sn);
     extra.clear();
     for (i, l) in lines.iter().enumerate() {
@@ -494,25 +528,30 @@ fn draw_stats(g: &mut Gfx, th: &Theme, sn: &StatsSnapshot, lines: &[String], vr:
     let (vw, vh) = g.measure(Font::Mono, vals, 2000.0);
     let (ew, eh) = if extra.is_empty() { (0.0, 0.0) } else { g.measure(Font::Mono, extra, 2000.0) };
     let gap = 16.0;
-    let w = (12.0 + lw + gap + vw + 12.0).max(ew + 24.0).ceil();
-    let h = (10.0 + lh.max(vh) + if eh > 0.0 { 13.0 + eh } else { 0.0 } + 10.0).ceil();
-    let r = g.snap(Rect::new(vr.x + 16.0, vr.y + 16.0, w, h));
+    let w = (14.0 + lw + gap + vw + 14.0).max(ew + 28.0).ceil();
+    let h = (12.0 + lh.max(vh) + if eh > 0.0 { 13.0 + eh } else { 0.0 } + 12.0).ceil();
+    StatsGeom { r: g.snap(Rect::new(vr.x + 16.0, vr.y + 16.0, w, h)), lw, lh, vh, eh }
+}
+
+fn draw_stats(g: &mut Gfx, th: &Theme, sg: &StatsGeom, vals: &str, extra: &str) {
+    let r = sg.r;
+    let (lw, lh, vh, eh) = (sg.lw, sg.lh, sg.vh, sg.eh);
+    let gap = 16.0;
+    g.glass(SURF_STATS, r, 12.0, 1.0, 1.0, &th.stats);
     let mut key = Hasher::default();
     key.str(vals);
     key.str(extra);
     key.u64(th.dark as u64);
     key.f32(r.w);
     key.f32(r.h);
-    // The numbers change about once per second; other frames just composite the cached panel.
+    // The numbers change about once per second; other frames just composite the cached text.
     if g.layer_begin(LAYER_STATS, r, key.finish()) {
-        g.fill_rrect(r, 10.0, th.panel);
-        g.stroke_rrect(r, 10.0, th.hairline.mul_a(0.7));
-        g.text_at(Font::Mono, STATS_LABELS, r.x + 12.0, r.y + 10.0, 2000.0, th.text2);
-        g.text_at(Font::Mono, vals, r.x + 12.0 + lw + gap, r.y + 10.0, 2000.0, th.text);
+        g.text_at(Font::Mono, STATS_LABELS, r.x + 14.0, r.y + 12.0, 2000.0, th.text2);
+        g.text_at(Font::Mono, vals, r.x + 14.0 + lw + gap, r.y + 12.0, 2000.0, th.text);
         if eh > 0.0 {
-            let y = r.y + 10.0 + lh.max(vh) + 6.0;
-            g.hline(r.x + 12.0, r.right() - 12.0, y, th.separator);
-            g.text_at(Font::Mono, extra, r.x + 12.0, y + 7.0, 2000.0, th.text2);
+            let y = r.y + 12.0 + lh.max(vh) + 6.0;
+            g.hline(r.x + 14.0, r.right() - 14.0, y, th.separator);
+            g.text_at(Font::Mono, extra, r.x + 14.0, y + 7.0, 2000.0, th.text2);
         }
         g.layer_end();
     }
@@ -520,10 +559,10 @@ fn draw_stats(g: &mut Gfx, th: &Theme, sn: &StatsSnapshot, lines: &[String], vr:
 }
 
 /// Large mm:ss.mmm readout plus two rows of ten cells (10 ms and 100 ms digits) so every
-/// frame of a 240 fps phone video can be read. Always white on black for maximum contrast.
-/// The panel, labels and unlit cells are a cached layer; per frame only the 9 digits and the
-/// 2 lit cells are drawn (this overlay is on while latency is being measured).
-fn draw_stopwatch(g: &mut Gfx, s: &UiState, vr: Rect, win: (f32, f32), now: u64) {
+/// frame of a 240 fps phone video can be read. Always white on (near) black glass for maximum
+/// contrast. The labels and unlit cells are a cached layer, the glass is a fill and a cached
+/// lighting atlas; per frame only the 9 digits and the 2 lit cells are drawn on top.
+fn draw_stopwatch(g: &mut Gfx, s: &UiState, th: &Theme, vr: Rect, win: (f32, f32), now: u64) {
     let ms_total = now.saturating_sub(s.stopwatch_t0) / 1_000_000;
     let mm = ((ms_total / 60_000) % 100) as usize;
     let ss = ((ms_total / 1000) % 60) as usize;
@@ -556,8 +595,8 @@ fn draw_stopwatch(g: &mut Gfx, s: &UiState, vr: Rect, win: (f32, f32), now: u64)
     key.f32(r.h);
     key.f32(cell_w);
     key.f32(cell_h);
+    g.glass(SURF_CLOCK, r, 14.0, 1.0, 1.0, &th.clock);
     if g.layer_begin(LAYER_CLOCK, r, key.finish()) {
-        g.fill_rrect(r, 10.0, BLACK);
         for (ri, label) in labels.iter().enumerate() {
             g.text_in(Font::Tiny, label, Rect::new(r.x + pad, row_y(ri), label_w - 6.0, cell_h), dim_text);
             for (c, d) in DIGITS.iter().enumerate() {
@@ -583,19 +622,21 @@ fn draw_stopwatch(g: &mut Gfx, s: &UiState, vr: Rect, win: (f32, f32), now: u64)
     }
 }
 
-fn draw_toast(g: &mut Gfx, s: &UiState, th: &Theme, win: (f32, f32), now: u64) {
-    let Some((msg, t0)) = &s.toast else { return };
+fn toast_geom(g: &mut Gfx, s: &UiState, win: (f32, f32), now: u64) -> Option<(Rect, f32)> {
+    let (msg, t0) = s.toast.as_ref()?;
     let a = s.toast_alpha(now);
     if a <= 0.0 {
-        return;
+        return None;
     }
     let slide = -8.0 * (1.0 - ease_out(progress(now, *t0, TOAST_IN_MS * MS)));
     let (tw, _) = g.measure(Font::BodyBold, msg, (win.0 - 80.0).max(100.0));
-    let w = (tw + 40.0).ceil();
-    let h = 36.0;
-    let r = g.snap(Rect::new((win.0 - w) * 0.5, 24.0 + slide, w, h));
-    g.shadow(r, h * 0.5, th.shadow * a * 0.5);
-    g.fill_rrect(r, h * 0.5, th.toast_bg.mul_a(a));
-    g.stroke_rrect(r, h * 0.5, th.hairline.mul_a(a));
+    let w = (tw + 44.0).ceil();
+    let h = 38.0;
+    Some((g.snap(Rect::new((win.0 - w) * 0.5, 24.0 + slide, w, h)), a))
+}
+
+fn draw_toast(g: &mut Gfx, s: &UiState, th: &Theme, r: Rect, a: f32) {
+    let Some((msg, _)) = &s.toast else { return };
+    g.glass(SURF_TOAST, r, r.h * 0.5, a, 1.0, &th.toast);
     g.text_in(Font::BodyBold, msg, r, th.text.mul_a(a));
 }
